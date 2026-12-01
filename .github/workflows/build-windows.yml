@@ -2,15 +2,26 @@ name: Build SnowAir (Windows x64)
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_run_id:
+        description: "Optional existing successful run ID to publish to release without rebuilding"
+        required: false
+        default: ""
+      release_tag:
+        description: "Release tag to upload SnowAir.exe assets to"
+        required: false
+        default: "v0.1.28-hover-fix.1"
   push:
     branches:
       - build/win-ci
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
   build:
+    if: ${{ !contains(github.event.head_commit.message, '[publish-only]') && (github.event_name != 'workflow_dispatch' || inputs.publish_run_id == '') }}
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -154,3 +165,20 @@ jobs:
             Native/x64/Release/SnowAir.exe
             Native/x64/Release/SnowAir-selftest.log
           retention-days: 30
+
+  publish-release:
+    if: ${{ contains(github.event.head_commit.message, '[publish-only]') || (github.event_name == 'workflow_dispatch' && inputs.publish_run_id != '') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download verified artifact and attach to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ inputs.publish_run_id || '46746873460' }}
+          REL_TAG: ${{ inputs.release_tag || 'v0.1.28-hover-fix.1' }}
+        run: |
+          mkdir -p /tmp/dl
+          gh run download "$RUN_ID" -R "${{ github.repository }}" -n SnowAir-Lite-hover-fix-win64 -D /tmp/dl
+          ls -lh /tmp/dl
+          sha256sum /tmp/dl/SnowAir.exe
+          gh release upload "$REL_TAG" /tmp/dl/SnowAir.exe /tmp/dl/SnowAir-selftest.log -R "${{ github.repository }}" --clobber
+
