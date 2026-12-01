@@ -1,6 +1,7 @@
 #pragma once
 #include "AnnotHost.h"
 #include "CutMask.h"
+#include "HoverPickLogic.h"
 #include "../Shape/LaserStroke.h"
 #include "MouseFxParams.h"
 
@@ -541,4 +542,5 @@ private:
 	Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brushBg, brushShadow, brushText, brushMuted, brushHint, crossBrush;
 	std::unique_ptr<class Tip> tip;
 	InfoHit infoTipHit_{ InfoHit::None };
+	HoverPick::WheelDetentAccumulator wheelHoverAccum_;
 };

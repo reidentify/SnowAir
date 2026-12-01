@@ -10,6 +10,7 @@
 #include "Win/PixLens.h"
 #include "Win/CursorImage.h"
 #include "Win/LongMatch.h"
+#include "Win/HoverPickLogic.h"
 #include <cstdio>
 
 namespace
@@ -726,6 +727,86 @@ int RunSelfTest()
 		check(FowStore::load(fowPath + L".missing", missing, error) == FowStore::Status::Missing,
 			L"FowStore::load 文件不存在返回 Missing");
 		DeleteFileW(fowPath.c_str());
+	}
+
+	// —— HoverPick：元素命中链、多分支下钻、粗跳阻尼与滚轮层级 ——
+	{
+		using namespace HoverPick;
+		const Box mon{ 0, 0, 1920, 1080 };
+		const Box winBox{ 0, 0, 1920, 1040 };
+		const Box docBox{ 0, 80, 1920, 2800 };      // 超出屏幕高度的整页文档
+		const Box mainBox{ 220, 140, 1700, 2600 };  // 超出屏幕的主卡片
+		const Box tableBox{ 240, 220, 1400, 860 };  // GitHub 文件列表 <table>
+		const Box rowBox{ 240, 300, 1400, 342 };    // 单行 <tr>
+		const Box cellBox{ 260, 302, 520, 340 };    // 文件名 <td>
+		const Box textBox{ 260, 301, 390, 341 };    // 1px 行高/DPI 溢出 <td> 上下边缘
+		const Pt ptText{ 310, 320 };
+		const Pt ptBlank{ 720, 320 };               // 同一行空白处（非文字）
+
+		// 1) 1px 溢出容差 + 先裁屏再去重：不能丢失 td/tr/table，且超屏长容器裁屏后不留重复死刻度
+		const auto merged = mergeLeafAndAncestors(
+			textBox, { cellBox, rowBox }, { tableBox, mainBox, docBox }, {}, winBox);
+		const auto path = clipAndNormalizePath(merged, mon, ptText);
+		check(path.size() == 7 && equal(path[0], textBox) && equal(path[1], cellBox)
+			&& equal(path[2], rowBox) && equal(path[3], tableBox),
+			L"HoverPick::clipAndNormalizePath 保留 1px 溢出父行并按面积升序排列");
+
+		// 2) progress 回调绝不能用更粗的 [整页, 整窗] 覆写现有更细选框
+		check(!shouldAcceptProgress(textBox, { intersect(docBox, winBox), winBox }),
+			L"HoverPick::shouldAcceptProgress 拒绝更粗 progress 覆写 hoverPath_");
+		check(shouldAcceptProgress(rowBox, { textBox, cellBox, rowBox }),
+			L"HoverPick::shouldAcceptProgress 接受更细 progress 收窄");
+
+		// 3) 超时 / 预算耗尽不标 failed=true
+		check(!shouldMarkNodeFailed(true, false) && !shouldMarkNodeFailed(false, true)
+			&& shouldMarkNodeFailed(false, false),
+			L"HoverPick::shouldMarkNodeFailed 仅非超时显式拒绝才标记失败");
+
+		// 4) MSAA 命中整页视口不得覆盖已下钻出的列表容器
+		const Box viewportBox{ 0, 80, 1920, 1040 };
+		check(!shouldAcceptMsaaLeaf(viewportBox, winBox, true, tableBox),
+			L"HoverPick::shouldAcceptMsaaLeaf 拒绝整页 MSAA 覆盖更细 UIA 容器");
+		check(shouldAcceptMsaaLeaf(textBox, winBox, true, tableBox),
+			L"HoverPick::shouldAcceptMsaaLeaf 允许更细 MSAA 叶子胜出");
+
+		// 5) 空白处实时粗跳阻尼：滑到同一行非文字区且 168ms 超时返回整窗时，先退回 <tr> 而不是闪跳整窗
+		const auto damped = selectDampedFallback(path, textBox, { winBox }, true, false, ptBlank);
+		check(damped.applied && !damped.path.empty() && equal(damped.path.front(), rowBox),
+			L"HoverPick::selectDampedFallback 空白处超时阻尼退回父行而非全窗");
+		const auto settled = selectDampedFallback(path, textBox, { winBox }, true, true, ptBlank);
+		check(!settled.applied,
+			L"HoverPick::selectDampedFallback 驻留细化结论不再阻尼");
+
+		// 6) 滚轮步进锁定放大后的新父框（而非旧小框）+ 物理刻度累积
+		const auto stepUp = applyWheelStep(path, 0, +1);
+		check(stepUp.changed && stepUp.nextLevel == 1 && equal(stepUp.lockRect, cellBox),
+			L"HoverPick::applyWheelStep 放大锁定新选中的父框而非刚离开的小框");
+		WheelDetentAccumulator acc;
+		check(acc.feed(15.f, 55.f, 100) == 0 && acc.feed(15.f, 55.f, 110) == 0
+			&& acc.feed(15.f, 55.f, 120) == 0 && acc.feed(15.f, 55.f, 130) == 1,
+			L"HoverPick::WheelDetentAccumulator 精密触控板小增量满一刻度步进 1 级");
+		check(acc.feed(60.f, 55.f, 500) == 1,
+			L"HoverPick::WheelDetentAccumulator 标准鼠标单格立即可触发");
+
+		// 7) 逆 Z 序多分支下钻：穿透大号空包裹兄弟命中 GitHub 表格，同时不穿透前景小弹窗
+		struct MockNode { Box r; std::vector<int> kids; };
+		std::vector<MockNode> tree{
+			/*0 win*/        { winBox,   { 1, 5 } },
+			/*1 main*/       { mainBox,  { 2 } },
+			/*2 table*/      { tableBox, { 3 } },
+			/*3 row*/        { rowBox,   { 4 } },
+			/*4 text*/       { textBox,  {} },
+			/*5 emptyWrap*/  { Box{ 10, 80, 1910, 1030 }, {} }, // 非等框大包裹层（旧逻辑会卡死）
+		};
+		const auto walkRes = walkTreeMultiBranch(
+			0, ptText, WalkConfig{},
+			[&](int) { return ExpandStatus::Ok; },
+			[&](int i) -> const std::vector<int>& { return tree[i].kids; },
+			[&](int i) { return tree[i].r; },
+			[] { return false; },
+			[](int) {});
+		check(walkRes.bestNode == 4 && walkRes.backtracksUsed == 1,
+			L"HoverPick::walkTreeMultiBranch 穿透非等框大包裹兄弟找到深层文字节点");
 	}
 
 	if (g_log)

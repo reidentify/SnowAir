@@ -12,6 +12,7 @@
 #include <mutex>
 #include <include/Ling.h>
 #include "CutMask.h"
+#include "HoverPickLogic.h"
 #include "../Tool/DpiUtil.h"
 #include "../Tool/ToolbarTheme.h"
 #include "../Tool/ToolbarChrome.h"
@@ -19,6 +20,24 @@
 using namespace Microsoft::WRL;
 
 namespace {
+	HoverPick::Box toBox(const RECT& r) { return HoverPick::Box{ r.left, r.top, r.right, r.bottom }; }
+	RECT fromBox(const HoverPick::Box& b) { return RECT{ b.left, b.top, b.right, b.bottom }; }
+	HoverPick::Box toBox(const D2D1_RECT_F& r)
+	{
+		return HoverPick::Box{
+			static_cast<long>(std::lround(r.left)),
+			static_cast<long>(std::lround(r.top)),
+			static_cast<long>(std::lround(r.right)),
+			static_cast<long>(std::lround(r.bottom))
+		};
+	}
+	D2D1_RECT_F toD2D(const HoverPick::Box& b)
+	{
+		return D2D1::RectF(static_cast<float>(b.left), static_cast<float>(b.top),
+			static_cast<float>(b.right), static_cast<float>(b.bottom));
+	}
+	HoverPick::Pt toPt(POINT p) { return HoverPick::Pt{ p.x, p.y }; }
+
 	bool isCloaked(HWND hwnd)
 	{
 		BOOL cloaked = FALSE;
@@ -103,12 +122,6 @@ namespace {
 		return pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
 	}
 
-	/** b 完全落在 a 里（用于判断祖先容器） */
-	bool rectContainsRect(const RECT& a, const RECT& b)
-	{
-		return b.left >= a.left && b.top >= a.top && b.right <= a.right && b.bottom <= a.bottom;
-	}
-
 	RECT monitorRectAt(POINT screen)
 	{
 		HMONITOR mon = MonitorFromPoint(screen, MONITOR_DEFAULTTONEAREST);
@@ -180,8 +193,10 @@ namespace {
 	// 同一次截图会话里，窗口几何基本稳定。以前每次悬停都重新枚举顶层窗、逐个查 DWM 属性、
 	// 再枚举一遍子窗，鼠标一动就重复几十上百次跨进程调用；现在这份结果按会话缓存，查询时
 	// 只做本地矩形比对，桌面快照过期再重建。
-	constexpr ULONGLONG kSnapshotTtlMs{ 400 };   // 新窗口/弹层出现后最多这么久能被看到
-	constexpr ULONGLONG kTreeTtlMs{ 700 };        // 无障碍树空闲超过这么久就重建一次
+	// 截图会话期间屏幕画面已冻结，缓存会在会话结束/取消时由 invalidateCache 显式清空；
+	// 此前 700ms 过期会在用户停顿思考不足 1 秒时反复销毁整棵树，引发冷启超时与整窗闪跳。
+	constexpr ULONGLONG kSnapshotTtlMs{ 2000 };
+	constexpr ULONGLONG kTreeTtlMs{ 15000 };
 	constexpr size_t kMaxCachedTrees{ 3 };
 	constexpr size_t kMaxTreeNodes{ 12000 };
 	// UIA 提供者超时（UIA_E_TIMEOUT）：目标进程刚被无障碍查询唤醒时常见，值得补一次
@@ -280,6 +295,10 @@ namespace {
 		EnumChildWindows(w.hwnd, [](HWND child, LPARAM lp) -> BOOL {
 			auto* cc = reinterpret_cast<Ctx*>(lp);
 			if (!IsWindowVisible(child)) return TRUE;
+			// 跳过 Chromium 合成器空子窗：它没有任何无障碍子节点，却与渲染子窗等大，容易抢占 anchor
+			wchar_t cls[64]{};
+			if (GetClassNameW(child, cls, 64) > 0 && wcscmp(cls, L"Intermediate D3D Window") == 0)
+				return TRUE;
 			RECT r{};
 			if (!GetWindowRect(child, &r) || !rectValid(r)) return TRUE;
 			int depth = 0;
@@ -457,10 +476,11 @@ namespace {
 		if (tree.nodes[index].failed || !tree.nodes[index].el) return ExpandState::Failed;
 
 		if (!tree.nodes[index].fetched) {
-			// 单次跨进程调用再单独限一遍：一个卡住的提供者不该把整轮预算吃光
+			// 单次跨进程调用再单独限一遍：剩余预算过短（<25ms）直接返回 Pending，
+			// 避免向繁忙的浏览器发一个注定超时的 1ms 跨进程调用。
 			const LONGLONG remaining = (std::min)((LONGLONG)deadline - (LONGLONG)GetTickCount(),
 				(LONGLONG)callLimit);
-			if (remaining <= 1) return ExpandState::Pending;
+			if (remaining < 25) return ExpandState::Pending;
 			armTimeout(tree, (DWORD)remaining);
 
 			IUIAutomationElement* holder{ nullptr };
@@ -477,7 +497,7 @@ namespace {
 					tree.nodes[index].retried = true;
 					const LONGLONG again = (std::min)((LONGLONG)deadline - (LONGLONG)GetTickCount(),
 						(LONGLONG)callLimit);
-					if (again > 1) {
+					if (again >= 25) {
 						armTimeout(tree, (DWORD)again);
 						hr = tree.nodes[index].el->BuildUpdatedCache(tree.creq, &holder);
 					}
@@ -489,6 +509,12 @@ namespace {
 			else if (SUCCEEDED(hr)) hr = E_FAIL;
 			if (holder) holder->Release();
 			if (!holder || FAILED(hr)) {
+				// 关键修复：超时或本轮预算耗尽时返回 Pending（不标 failed），
+				// 防止整个网页 DOM 子树被一次 168ms 超时永久毒化跳过。
+				const bool timedOut = (hr == kUiaTimeout);
+				const bool expired = (LONGLONG)GetTickCount() >= (LONGLONG)deadline;
+				if (!HoverPick::shouldMarkNodeFailed(timedOut, expired))
+					return ExpandState::Pending;
 				tree.nodes[index].failed = true;
 				return ExpandState::Failed;
 			}
@@ -505,6 +531,7 @@ namespace {
 		}
 
 		IUIAutomationElementArray* arr = tree.nodes[index].pending;
+		const RECT parentClip = rectValid(tree.nodes[index].rect) ? tree.nodes[index].rect : tree.bounds;
 		while (tree.nodes[index].pendingNext < tree.nodes[index].pendingTotal) {
 			if ((LONGLONG)GetTickCount() >= (LONGLONG)deadline) return ExpandState::Pending;
 			if ((tree.nodes[index].pendingNext & 0x3F) == 0
@@ -523,8 +550,8 @@ namespace {
 				child->Release();
 				continue;
 			}
-			// 先裁到窗口：坐标失效的陈旧节点会在这一步被丢掉
-			RECT clipped = intersectRect(br, tree.bounds);
+			// 裁到父节点与窗口范围：防止 CSS overflow:hidden 子元素在容器外抢命中
+			RECT clipped = intersectRect(intersectRect(br, parentClip), tree.bounds);
 			if (clipped.right - clipped.left < 2 || clipped.bottom - clipped.top < 2) {
 				child->Release();
 				continue;
@@ -547,40 +574,9 @@ namespace {
 		return ExpandState::Ok;
 	}
 
-	/** 本层含点的最后一个兄弟；没有返回 -1。后出现的兄弟在绘制顺序上压在先出现的上面。 */
-	int lastContainingChild(const DrillTree& tree, int index, POINT pt)
-	{
-		const std::vector<int>& sibs = tree.nodes[index].children;
-		for (int i = (int)sibs.size() - 1; i >= 0; --i)
-			if (rectContainsPt(tree.nodes[sibs[i]].rect, pt)) return sibs[i];
-		return -1;
-	}
-
-	/** 走死时的回溯：只沿"与父同框的结构容器"向上退，去找更早的、同样含点的兄弟分支。
-	 *  Chromium 一类框架会在内容分支之后再挂一个等尺寸的包裹层，不回退就会在第一层断掉。 */
-	int earlierOverlappingBranch(const DrillTree& tree, int index, POINT pt)
-	{
-		int cur = index;
-		while (true) {
-			const int parent = tree.nodes[cur].parent;
-			if (parent < 0 || !tree.nodes[cur].structural
-				|| !rectEqual(tree.nodes[parent].rect, tree.nodes[cur].rect))
-				return -1;
-			const std::vector<int>& sibs = tree.nodes[parent].children;
-			for (int i = 0; i < (int)sibs.size(); ++i) {
-				const int ci = sibs[i];
-				if (ci == cur) break;
-				if (rectContainsPt(tree.nodes[ci].rect, pt)) return ci;
-			}
-			cur = parent;
-		}
-	}
-
 	PickPath buildPickPath(const DrillTree& tree, int cur, POINT pt)
 	{
 		// 从最细节点往上收，得到的就是"最细 → 窗口"的顺序（PickPath 约定 [0] 是最细节点）。
-		// 之前这里又 reverse 了一次，返回的是"窗口 → 最细"，下游把 front() 当叶子用，
-		// 于是永远拿到最外层整窗矩形 —— 浏览器标签栏/地址栏这类深层控件因此一直选不中。
 		PickPath path;
 		for (int i = cur; i >= 0 && i < (int)tree.nodes.size(); i = tree.nodes[i].parent) {
 			const RECT r = tree.nodes[i].rect;
@@ -592,121 +588,221 @@ namespace {
 		return path;
 	}
 
-	/** 在缓存树里走到最细节点。
-	 *  pending 回写"还有没展开完的层"（预算/超时/被新请求打断），停稳后可以接着钻。 */
+	/** 在缓存树里用受限逆 Z 序多分支下钻到最细节点。
+	 *  替代原"只钻最后一个兄弟 + 仅 0px 同框 Pane/Group 回溯"的单路逻辑，
+	 *  能穿透 Chromium/React 重叠包裹层并保护前景弹窗不被下层穿透。 */
 	bool walkTree(DrillTree& tree, POINT pt, DWORD budgetMs, DWORD callLimitMs, bool refine,
 		uint64_t seq, const std::function<void(const PickPath&)>& publish,
-		bool& pending, PickPath& out)
+		bool& pending, PickPath& out, IUIAutomationElement** bestElOut = nullptr)
 	{
 		pending = false;
 		out.clear();
+		if (bestElOut) *bestElOut = nullptr;
 		const DWORD deadline = GetTickCount() + budgetMs;
-		constexpr int kMaxSteps = 80;
-		int cur = 0;
 		ULONGLONG lastPublish = 0;
-		for (int step = 0; step < kMaxSteps; ++step) {
-			if (g_latestQuerySeq.load(std::memory_order_relaxed) != seq) {
-				pending = true;
-				break;
-			}
-			const ExpandState st = expandNode(tree, cur, deadline, callLimitMs, seq);
-			if (st == ExpandState::Pending) {
-				pending = true;
-				break;
-			}
-			if (st == ExpandState::Failed) break;
 
-			const int child = lastContainingChild(tree, cur, pt);
-			if (child >= 0) {
-				cur = child;
-				// 细化阶段边钻边回传：用户先看到大框，再一格格收到最细节点
+		HoverPick::WalkConfig cfg;
+		cfg.maxSteps = refine ? 220 : 120;
+		cfg.maxDepth = 64;
+		cfg.maxBranchesPerNode = 6;
+		cfg.maxTotalBacktracks = refine ? 24 : 12;
+
+		const HoverPick::WalkOutcome res = HoverPick::walkTreeMultiBranch(
+			0,
+			toPt(pt),
+			cfg,
+			[&](int nodeIdx) -> HoverPick::ExpandStatus {
+				const ExpandState st = expandNode(tree, nodeIdx, deadline, callLimitMs, seq);
+				if (st == ExpandState::Ok) return HoverPick::ExpandStatus::Ok;
+				if (st == ExpandState::Pending) return HoverPick::ExpandStatus::Pending;
+				return HoverPick::ExpandStatus::Failed;
+			},
+			[&](int nodeIdx) -> const std::vector<int>& {
+				return tree.nodes[nodeIdx].children;
+			},
+			[&](int nodeIdx) -> HoverPick::Box {
+				return toBox(tree.nodes[nodeIdx].rect);
+			},
+			[&]() -> bool {
+				return g_latestQuerySeq.load(std::memory_order_relaxed) != seq
+					|| (LONGLONG)GetTickCount() >= (LONGLONG)deadline;
+			},
+			[&](int betterNode) {
 				if (refine && publish) {
 					const ULONGLONG now = GetTickCount64();
 					if (now - lastPublish >= 32) {
 						lastPublish = now;
-						PickPath partial = buildPickPath(tree, cur, pt);
+						PickPath partial = buildPickPath(tree, betterNode, pt);
 						if (!partial.empty()) publish(partial);
 					}
 				}
-				continue;
-			}
-			const int alt = earlierOverlappingBranch(tree, cur, pt);
-			if (alt < 0) break;
-			cur = alt;
-		}
-		out = buildPickPath(tree, cur, pt);
+			});
+
+		pending = res.pending;
+		const int best = res.bestNode;
+		if (bestElOut && best >= 0 && best < (int)tree.nodes.size())
+			*bestElOut = tree.nodes[best].el;
+		out = buildPickPath(tree, best, pt);
 		return !out.empty();
 	}
 
-	/** MSAA 机会回退：同样是"提供者自己的命中测试"，不依赖树遍历。现代 Chrome/Edge 是纯 UIA
-	 *  provider，AccessibleObjectFromWindow(OBJID_CLIENT) 直接失败 → 本函数快速返回空；老
-	 *  WebView / 某些第三方浏览器 / Firefox 树异常时，accHitTest 可补 UIA 的不足。 */
-	RECT msaaHitAt(HWND hwnd, POINT pt)
+	/** 沿 UIA RawViewWalker 向上补全被 ControlView 过滤掉的纯布局容器（如 GitHub 的 div/tr/td/table）。
+	 *  时间预算严格限制在 budgetMs 内，绝不拖慢实时悬停。 */
+	void collectRawViewAncestors(IUIAutomation* automation, IUIAutomation2* automation2,
+		IUIAutomationElement* leafEl, POINT pt, const RECT& bounds, DWORD budgetMs, PickPath& out)
 	{
-		if (!hwnd || !IsWindow(hwnd)) return RECT{ 0, 0, 0, 0 };
-		IAccessible* acc{ nullptr };
+		if (!automation || !leafEl || !rectValid(bounds) || budgetMs < 10) return;
+		IUIAutomationTreeWalker* rawWalker{ nullptr };
+		if (FAILED(automation->get_RawViewWalker(&rawWalker)) || !rawWalker) return;
+
+		const DWORD deadline = GetTickCount() + budgetMs;
+		IUIAutomationElement* cur = leafEl;
+		cur->AddRef();
+
+		for (int hop = 0; hop < 24; ++hop) {
+			const LONGLONG rem = (LONGLONG)deadline - (LONGLONG)GetTickCount();
+			if (rem < 5) break;
+			if (automation2) {
+				const DWORD ms = (DWORD)(std::min)(rem, (LONGLONG)budgetMs);
+				automation2->put_ConnectionTimeout(ms);
+				automation2->put_TransactionTimeout(ms);
+			}
+			IUIAutomationElement* parent{ nullptr };
+			if (FAILED(rawWalker->GetParentElement(cur, &parent)) || !parent) break;
+			cur->Release();
+			cur = parent;
+
+			RECT br{};
+			if (SUCCEEDED(cur->get_CurrentBoundingRectangle(&br))) {
+				const RECT clipped = intersectRect(br, bounds);
+				if (rectValid(clipped) && rectContainsPt(clipped, pt)) {
+					out.push_back(clipped);
+					if (rectEqual(clipped, bounds)) break;
+				}
+			}
+		}
+
+		if (cur) cur->Release();
+		rawWalker->Release();
+	}
+
+	/** MSAA 机会回退（递归下钻 + 向上爬 get_accParent 收集祖先链）：
+	 *  旧版只做 1 层 accHitTest 且不收祖先，导致滚轮一拨直接从文字跳到全文；
+	 *  新版最多递归下钻 16 层，命中后再沿 get_accParent 补齐父容器链。 */
+	bool msaaPathAt(HWND hwnd, POINT pt, PickPath& out)
+	{
+		out.clear();
+		if (!hwnd || !IsWindow(hwnd)) return false;
+		IAccessible* cur{ nullptr };
 		if (FAILED(AccessibleObjectFromWindow(hwnd, OBJID_CLIENT, IID_IAccessible,
-			reinterpret_cast<void**>(&acc))) || !acc)
-			return RECT{ 0, 0, 0, 0 };
+			reinterpret_cast<void**>(&cur))) || !cur)
+			return false;
+
 		VARIANT self{};
 		VariantInit(&self);
 		self.vt = VT_I4;
 		self.lVal = CHILDID_SELF;
-		VARIANT hit{};
-		VariantInit(&hit);
-		RECT out{ 0, 0, 0, 0 };
-		auto acceptRect = [&](long l, long t, long w, long h) {
-			if (w <= 0 || h <= 0) return;
+
+		auto readLoc = [&](IAccessible* acc, const VARIANT& var, RECT& rOut) -> bool {
+			long l = 0, t = 0, w = 0, h = 0;
+			if (FAILED(acc->accLocation(&l, &t, &w, &h, var)) || w < 2 || h < 2) return false;
 			const RECT r{ l, t, l + w, t + h };
-			if (rectContainsPt(r, pt) && w >= 2 && h >= 2) out = r;
+			if (!rectContainsPt(r, pt)) return false;
+			rOut = r;
+			return true;
 		};
-		const HRESULT hhr = acc->accHitTest(pt.x, pt.y, &hit);
-		if (SUCCEEDED(hhr) && hit.vt == VT_DISPATCH && hit.pdispVal) {
-			// accHitTest 直接返回了子对象本身（VT_DISPATCH）
-			IAccessible* sub{ nullptr };
-			if (SUCCEEDED(hit.pdispVal->QueryInterface(IID_IAccessible,
-				reinterpret_cast<void**>(&sub))) && sub) {
-				long l = 0, t = 0, w = 0, h = 0;
-				if (SUCCEEDED(sub->accLocation(&l, &t, &w, &h, self))) acceptRect(l, t, w, h);
-				sub->Release();
+
+		RECT curRect{};
+		bool hasCurRect = readLoc(cur, self, curRect);
+		RECT leafRect = curRect;
+		bool hasLeaf = hasCurRect;
+
+		for (int depth = 0; depth < 16; ++depth) {
+			VARIANT hit{};
+			VariantInit(&hit);
+			const HRESULT hhr = cur->accHitTest(pt.x, pt.y, &hit);
+			if (FAILED(hhr)) {
+				VariantClear(&hit);
+				break;
 			}
-		}
-		else if (SUCCEEDED(hhr) && hit.vt == VT_I4) {
-			if (hit.lVal == CHILDID_SELF) {
-				long l = 0, t = 0, w = 0, h = 0;
-				if (SUCCEEDED(acc->accLocation(&l, &t, &w, &h, self))) acceptRect(l, t, w, h);
+
+			IAccessible* nextAcc{ nullptr };
+			RECT nextRect{};
+			bool gotNextRect = false;
+
+			if (hit.vt == VT_DISPATCH && hit.pdispVal) {
+				if (SUCCEEDED(hit.pdispVal->QueryInterface(IID_IAccessible,
+					reinterpret_cast<void**>(&nextAcc))) && nextAcc) {
+					gotNextRect = readLoc(nextAcc, self, nextRect);
+				}
+			}
+			else if (hit.vt == VT_I4 && hit.lVal != CHILDID_SELF) {
+				IDispatch* disp{ nullptr };
+				if (SUCCEEDED(cur->get_accChild(hit, &disp)) && disp) {
+					if (SUCCEEDED(disp->QueryInterface(IID_IAccessible,
+						reinterpret_cast<void**>(&nextAcc))) && nextAcc) {
+						gotNextRect = readLoc(nextAcc, self, nextRect);
+					}
+					disp->Release();
+				}
+				if (!nextAcc) {
+					RECT simpleRect{};
+					if (readLoc(cur, hit, simpleRect)
+						&& (!hasLeaf || rectArea(simpleRect) < rectArea(leafRect))) {
+						leafRect = simpleRect;
+						hasLeaf = true;
+					}
+					VariantClear(&hit);
+					break;
+				}
 			}
 			else {
-				// 命中子对象 ID：先父对象带子 ID 直查，不支持再 get_accChild 换独立实例
-				VARIANT cv{};
-				VariantInit(&cv);
-				cv.vt = VT_I4;
-				cv.lVal = hit.lVal;
-				long l = 0, t = 0, w = 0, h = 0;
-				if (SUCCEEDED(acc->accLocation(&l, &t, &w, &h, cv))) {
-					acceptRect(l, t, w, h);
-				}
-				else {
-					IDispatch* disp{ nullptr };
-					if (SUCCEEDED(acc->get_accChild(cv, &disp)) && disp) {
-						IAccessible* childAcc{ nullptr };
-						if (SUCCEEDED(disp->QueryInterface(IID_IAccessible,
-							reinterpret_cast<void**>(&childAcc))) && childAcc) {
-							long l2 = 0, t2 = 0, w2 = 0, h2 = 0;
-							if (SUCCEEDED(childAcc->accLocation(&l2, &t2, &w2, &h2, self)))
-								acceptRect(l2, t2, w2, h2);
-							childAcc->Release();
-						}
-						disp->Release();
-					}
-				}
-				VariantClear(&cv);
+				VariantClear(&hit);
+				break;
 			}
+
+			VariantClear(&hit);
+			if (!nextAcc) break;
+			const bool improved = gotNextRect
+				&& (!hasCurRect || rectArea(nextRect) < rectArea(curRect) || !rectEqual(nextRect, curRect));
+			if (!improved) {
+				nextAcc->Release();
+				break;
+			}
+			cur->Release();
+			cur = nextAcc;
+			curRect = nextRect;
+			hasCurRect = true;
+			leafRect = nextRect;
+			hasLeaf = true;
 		}
+
+		if (hasLeaf) {
+			out.push_back(leafRect);
+			if (hasCurRect && !rectEqual(curRect, leafRect))
+				out.push_back(curRect);
+			// 向上爬 get_accParent 恢复中间祖先容器（cell -> row -> table -> document）
+			IAccessible* up = cur;
+			up->AddRef();
+			for (int hop = 0; hop < 24; ++hop) {
+				IDispatch* pdisp{ nullptr };
+				if (FAILED(up->get_accParent(&pdisp)) || !pdisp) break;
+				IAccessible* pacc{ nullptr };
+				const HRESULT qhr = pdisp->QueryInterface(IID_IAccessible, reinterpret_cast<void**>(&pacc));
+				pdisp->Release();
+				if (FAILED(qhr) || !pacc) break;
+				up->Release();
+				up = pacc;
+				RECT pr{};
+				if (readLoc(up, self, pr) && !rectEqual(pr, out.back()))
+					out.push_back(pr);
+			}
+			up->Release();
+		}
+
 		VariantClear(&self);
-		VariantClear(&hit);
-		acc->Release();
-		return out;
+		cur->Release();
+		return !out.empty();
 	}
 
 	// ---------------- 4) 桌面图标 ----------------
@@ -955,12 +1051,15 @@ namespace {
 			bool drilledPending = false;
 			bool drilledFiner = false;
 			RECT drilledBase = topBounds;
+			ComPtr<IUIAutomationElement> bestEl;
 
 			if (DrillTree* topTree = treeFor(topHwnd, topBounds, automation, creq, ctx.automation2)) {
 				bool pending = false;
-				const bool ok = walkTree(*topTree, screen, budgetMs, callLimitMs, refine, seq, progress, pending, drilled);
+				IUIAutomationElement* rawBest{ nullptr };
+				const bool ok = walkTree(*topTree, screen, budgetMs, callLimitMs, refine, seq, progress, pending, drilled, &rawBest);
 				drilledPending = pending;
 				drilledFiner = ok && drilled.size() >= 2;
+				if (rawBest) bestEl = rawBest;
 			}
 
 			// 顶层树只给到整块、或压根没给结果时，再换"光标下的子窗"树钻一次
@@ -971,7 +1070,8 @@ namespace {
 				if (DrillTree* anchorTree = treeFor(anchor, anchorBounds, automation, creq, ctx.automation2)) {
 					PickPath anchorPath;
 					bool pending = false;
-					const bool ok = walkTree(*anchorTree, screen, budgetMs, callLimitMs, refine, seq, progress, pending, anchorPath);
+					IUIAutomationElement* rawAnchorBest{ nullptr };
+					const bool ok = walkTree(*anchorTree, screen, budgetMs, callLimitMs, refine, seq, progress, pending, anchorPath, &rawAnchorBest);
 					if (pending) drilledPending = true;
 					const bool anchorFiner = ok && anchorPath.size() >= 2;
 					const bool better = anchorFiner && (!drilledFiner
@@ -980,17 +1080,19 @@ namespace {
 						drilled = std::move(anchorPath);
 						drilledFiner = true;
 						drilledBase = anchorBounds;
+						bestEl = rawAnchorBest;
 					}
 				}
 			}
 
 			const bool drilledOk = drilledFiner;
 
-			// 2) 选叶：只用下钻得到的叶子（命中测试只查目标窗口自己的树，绝不改动遮罩的窗口样式，
-			//    因此悬停查询再慢也不会影响鼠标输入）。下钻有时只停在铺满整页的容器上，这时先让
-			//    MSAA 的提供者命中测试补一刀；仍没有更细节点才退回整页级容器。
+			// 2) 选叶：下钻优先；下钻仅停在整页级容器时再让 MSAA 递归命中并爬父链补一刀。
+			//    MSAA 结果必须走 shouldAcceptMsaaLeaf 过滤，绝不允许 100% 视口覆盖已找到的更细容器。
 			RECT leaf{};
 			bool haveLeaf = false;
+			bool leafFromMsaa = false;
+			PickPath msaaAncestors;
 			auto consider = [&](const RECT& r, bool pageLevelAllowed) {
 				if (!rectValid(r) || rectEqual(r, drilledBase)) return;
 				const bool pageLevel = isPageLevelRect(r, drilledBase);
@@ -1002,26 +1104,47 @@ namespace {
 			};
 			if (drilledOk && !drilled.empty()) consider(drilled.front(), false);
 			if (!haveLeaf) {
-				// MSAA 机会回退：同样是提供者自己的命中测试，不依赖树遍历；失败即空、零副作用
-				const RECT ma = msaaHitAt(anchor, screen);
-				if (rectValid(ma) && ma.right - ma.left >= 4 && ma.bottom - ma.top >= 4) {
-					leaf = ma;
-					haveLeaf = true;
+				PickPath msaaPath;
+				if (msaaPathAt(anchor, screen, msaaPath) && !msaaPath.empty()) {
+					const HoverPick::Box drilledLeafBox = (drilledOk && !drilled.empty())
+						? toBox(drilled.front()) : HoverPick::Box{};
+					if (HoverPick::shouldAcceptMsaaLeaf(toBox(msaaPath.front()), toBox(drilledBase),
+						drilledOk && !drilled.empty(), drilledLeafBox)) {
+						leaf = msaaPath.front();
+						haveLeaf = true;
+						leafFromMsaa = true;
+						if (msaaPath.size() > 1)
+							msaaAncestors.assign(msaaPath.begin() + 1, msaaPath.end());
+					}
 				}
 			}
 			if (!haveLeaf && drilledOk && !drilled.empty()) consider(drilled.front(), true);
 
 			if (haveLeaf) {
-				out.push_back(leaf);
-				// 3) 祖先：下钻链里真正包含叶子的那些层，由内到外补齐，末尾放窗口本身
-				for (const RECT& r : drilled) {
-					if (rectEqual(r, out.back())) continue;
-					if (!rectContainsRect(r, out.back())) continue;
-					out.push_back(r);
+				// 3) 补全纯布局容器祖先（ControlView 会跳过部分网页 div/tr/td/table 包裹层）
+				PickPath rawAncestors;
+				if (!leafFromMsaa && bestEl && drilled.size() < 6) {
+					collectRawViewAncestors(automation, ctx.automation2, bestEl.Get(),
+						screen, drilledBase, refine ? 80u : 35u, rawAncestors);
 				}
-				if (rectValid(drilledBase) && !rectEqual(out.back(), drilledBase)
-					&& rectContainsRect(drilledBase, out.back()))
-					out.push_back(drilledBase);
+
+				auto toBoxVec = [](const PickPath& src) {
+					std::vector<HoverPick::Box> dst;
+					dst.reserve(src.size());
+					for (const RECT& r : src) dst.push_back(toBox(r));
+					return dst;
+				};
+				const std::vector<HoverPick::Box> merged = HoverPick::mergeLeafAndAncestors(
+					toBox(leaf),
+					toBoxVec(msaaAncestors),
+					toBoxVec(drilled),
+					toBoxVec(rawAncestors),
+					toBox(drilledBase),
+					HoverPick::kContainSlackPx);
+				out.reserve(merged.size());
+				for (const auto& b : merged) out.push_back(fromBox(b));
+				if (out.empty()) out.push_back(leaf);
+
 				coarse = isPageLevelRect(leaf, drilledBase) || drilledPending;
 				g_lastCoarse = coarse;
 				return true;
@@ -1045,16 +1168,18 @@ namespace {
 		const std::function<void(const PickPath&)>& progress, PickPath& out, bool& coarse)
 	{
 		const bool ok = elementAtRaw(screen, exclude, refine, seq, progress, out, coarse);
-		// 按"光标所在那块屏幕"裁剪：不少容器节点的布局盒远大于屏幕（实测整文档高的列容器），
-		// 整框看着就像"没找到元素"。只保留屏幕上真正可见的那部分。
+		// 先按"光标所在屏幕"裁剪，再按面积严格升序 + 容差近重复去重，
+		// 彻底消除高出屏幕的长容器裁屏后在滚轮中残留的多个重叠死刻度。
 		const RECT mon = monitorRectAt(screen);
-		for (RECT& r : out) {
-			if (rectValid(r) && rectValid(mon)) r = intersectRect(r, mon);
-		}
-		if (!out.empty() && !rectValid(out.front())) {
-			out.clear();
-			return false;
-		}
+		std::vector<HoverPick::Box> rawBoxes;
+		rawBoxes.reserve(out.size());
+		for (const RECT& r : out) rawBoxes.push_back(toBox(r));
+		const std::vector<HoverPick::Box> normalized = HoverPick::clipAndNormalizePath(
+			rawBoxes, toBox(mon), toPt(screen));
+		out.clear();
+		out.reserve(normalized.size());
+		for (const auto& b : normalized) out.push_back(fromBox(b));
+		if (out.empty()) return false;
 		return ok;
 	}
 
@@ -1068,8 +1193,9 @@ namespace {
 		// path[0] = 最细节点，后面依次是祖先，末尾是窗口本身
 		// coarse   = 结果还不够细（整块级容器 / 还有层没展开完），UI 侧据此武装驻留细化
 		// progress = 细化过程中的中间链，只用于刷新高亮，不代表查询结束
+		// refined  = 本次是否来自驻留细化长预算（实时粗框可启用阻尼，驻留细化结论直接落地）
 		using Sink = std::function<void(const PickPath& path, bool ok, uint64_t seq,
-			bool coarse, bool progress)>;
+			bool coarse, bool progress, bool refined)>;
 
 		std::mutex g_mtx;
 		std::condition_variable g_cv;
@@ -1092,6 +1218,7 @@ namespace {
 			bool ok{ false };
 			bool coarse{ false };
 			bool progress{ false };
+			bool refined{ false };
 			uint64_t seq{ 0 };
 		};
 
@@ -1099,7 +1226,7 @@ namespace {
 		{
 			if (msg == kMsgResult) {
 				std::unique_ptr<Payload> p{ reinterpret_cast<Payload*>(lp) };
-				if (p && g_sink) g_sink(p->path, p->ok, p->seq, p->coarse, p->progress);
+				if (p && g_sink) g_sink(p->path, p->ok, p->seq, p->coarse, p->progress, p->refined);
 				return 0;
 			}
 			return DefWindowProcW(hwnd, msg, wp, lp);
@@ -1145,9 +1272,9 @@ namespace {
 				PickPath path;
 				bool coarse = false;
 				// 细化阶段把中间链直接回传：大框先出现，再逐级收到最细节点
-				auto publish = [ui, seq](const PickPath& p) {
+				auto publish = [ui, seq, refine](const PickPath& p) {
 					if (!ui || p.empty()) return;
-					auto* payload = new Payload{ p, true, false, true, seq };
+					auto* payload = new Payload{ p, true, false, true, refine, seq };
 					if (!PostMessageW(ui, kMsgResult, 0, reinterpret_cast<LPARAM>(payload)))
 						delete payload;
 				};
@@ -1155,7 +1282,7 @@ namespace {
 
 				lk.lock();
 				if (g_stop || !ui) continue;
-				auto* payload = new Payload{ std::move(path), ok, coarse, false, seq };
+				auto* payload = new Payload{ std::move(path), ok, coarse, false, refine, seq };
 				if (!PostMessageW(ui, kMsgResult, 0, reinterpret_cast<LPARAM>(payload))) delete payload;
 			}
 			lk.unlock();
@@ -1247,36 +1374,55 @@ CutMask::CutMask(Ling::WinBase* win) :win{ win }
 	// 会话开始：清掉上一会话留下的窗口快照/下钻树
 	HoverQuery::invalidateCache();
 	// 查询线程的结果回到 UI 线程后在这里落地：序号比当前投递旧的结果直接丢（光标早已经移开）
-	HoverQuery::setSink([this](const PickPath& path, bool ok, uint64_t seq, bool coarse, bool progress) {
+	HoverQuery::setSink([this](const PickPath& path, bool ok, uint64_t seq, bool coarse, bool progress, bool refined) {
 		if (!this->win || seq != hoverSeq_) return;
 		// 锁定期内忽略旧查询结果，避免层级被改回去
 		if (hoverLock_) return;
-		// 细化过程中的中间链：只刷新高亮，不结束查询，也不改写细化状态
+
+		auto convertPath = [&](const PickPath& src, std::vector<HoverPick::Box>& boxesOut) {
+			boxesOut.clear();
+			boxesOut.reserve(src.size());
+			for (const RECT& r : src)
+				boxesOut.push_back(toBox(clientRectFromScreen(r, this->win)));
+		};
+
+		// 细化过程中的中间链：先校验面积是否真变小，再写入 hoverPath_！
+		// 旧代码先 hoverPath_.clear() 覆写成 [整页, 整窗]，后判面积才 return，
+		// 导致绿框看起来还在文字上、内存里滚轮链已被冲坏，一拨滚轮直接跳全文。
 		if (progress) {
 			if (hoverLevel_ > 0) return;   // 已滚轮放大时，细化结果不回落最细层级
 			if (!ok || path.empty()) return;
+			std::vector<HoverPick::Box> progBoxes;
+			convertPath(path, progBoxes);
+			if (!HoverPick::shouldAcceptProgress(toBox(hoverTarget_), progBoxes)) return;
 			hoverPath_.clear();
-			hoverPath_.reserve(path.size());
-			for (const RECT& r : path)
-				hoverPath_.push_back(clientRectFromScreen(r, this->win));
-			const D2D1_RECT_F next = hoverPath_.front();
-			if (!(next.right > next.left)) return;
-			// 只接受更小的框：细化链是逐级收窄的，ancestor 级别的大框不该把高亮放回去
-			const float nextArea = (next.right - next.left) * (next.bottom - next.top);
-			const float curArea = (hoverTarget_.right - hoverTarget_.left) * (hoverTarget_.bottom - hoverTarget_.top);
-			if (curArea > 0.f && nextArea >= curArea) return;
-			setHoverTarget(next, true);
+			hoverPath_.reserve(progBoxes.size());
+			for (const auto& b : progBoxes) hoverPath_.push_back(toD2D(b));
+			setHoverTarget(hoverPath_.front(), true);
 			return;
 		}
+
 		// 结果回来 = 这一轮查询结束；过期请求被"只做最新一次"合并丢弃时没有结果回来，
 		// 也不影响输入（查询全程不碰遮罩的窗口样式与鼠标捕获）。
-		hoverCoarse_ = coarse;
+		std::vector<HoverPick::Box> prevBoxes;
+		prevBoxes.reserve(hoverPath_.size());
+		for (const auto& r : hoverPath_) prevBoxes.push_back(toBox(r));
+
+		std::vector<HoverPick::Box> incomingBoxes;
+		if (ok && !path.empty()) convertPath(path, incomingBoxes);
+
+		// 实时查询（refined=false）在空白处超时退回整页/整窗时启用阻尼：
+		// 若旧链里还有包含当前光标的非整页父容器（如同一行 <tr>/<table>），先平滑退到该容器，
+		// 再由 80ms 后的驻留细化（refined=true）确认，彻底消除"小框 ↔ 全窗口"剧烈抽搐。
+		const HoverPick::DampedFallback damped = HoverPick::selectDampedFallback(
+			prevBoxes, toBox(hoverTarget_), incomingBoxes, coarse, refined, toPt(lastHoverQueryPos_));
+
+		const std::vector<HoverPick::Box>& chosen = damped.applied ? damped.path : incomingBoxes;
+		hoverCoarse_ = coarse || damped.applied;
 		hoverPath_.clear();
-		if (ok) {
-			hoverPath_.reserve(path.size());
-			for (const RECT& r : path)
-				hoverPath_.push_back(clientRectFromScreen(r, this->win));
-		}
+		hoverPath_.reserve(chosen.size());
+		for (const auto& b : chosen) hoverPath_.push_back(toD2D(b));
+
 		if (hoverLevel_ < 0) hoverLevel_ = 0;
 		if (!hoverPath_.empty() && hoverLevel_ >= (int)hoverPath_.size())
 			hoverLevel_ = (int)hoverPath_.size() - 1;
@@ -1284,7 +1430,7 @@ CutMask::CutMask(Ling::WinBase* win) :win{ win }
 		// 只把亚像素差异当作"没变"。以前还容忍 1~2px，结果细化出来的更小元素被当成抖动丢掉，
 		// 光标下明明已经换成相邻的小元素，框却停在旧位置，单击确认时就差那 1~2px。
 		if (!rectEq(hoverTarget_, next)) setHoverTarget(next, true);
-		if (coarse) scheduleHoverRefine();
+		if (hoverCoarse_) scheduleHoverRefine();
 		else stopHoverRefine();
 	});
 	strokeWidth = 2.f * selectionDpi();
@@ -1377,18 +1523,19 @@ void CutMask::setHoverTarget(const D2D1_RECT_F& target, bool animate)
 bool CutMask::wheelHover(int dir)
 {
 	if (!hoverPicking_ || hoverPath_.size() < 2) return false;
-	int level = hoverLevel_;
-	if (level < 0) level = 0;
-	if (level >= (int)hoverPath_.size()) level = (int)hoverPath_.size() - 1;
-	const int next = std::max(0, std::min((int)hoverPath_.size() - 1, level + (dir > 0 ? 1 : -1)));
-	if (next == level) return false;
-	hoverLevel_ = next;
-	// 放大时锁定刚离开的较细元素，缩小时锁定新选中的较细元素
-	hoverLockRect_ = hoverPath_[dir > 0 ? level : next];
+	std::vector<HoverPick::Box> boxes;
+	boxes.reserve(hoverPath_.size());
+	for (const auto& r : hoverPath_) boxes.push_back(toBox(r));
+	const HoverPick::WheelStepResult step = HoverPick::applyWheelStep(boxes, hoverLevel_, dir);
+	if (!step.changed) return false;
+	hoverLevel_ = step.nextLevel;
+	// 无论放大还是缩小，均锁定"新选中的目标框"（hoverPath_[next]），
+	// 避免放大后仍锁着刚离开的极小文字框、鼠标微移几像素就把层级归零重查。
+	hoverLockRect_ = hoverPath_[step.nextLevel];
 	hoverLock_ = true;
 	stopHoverRefine();
 	// 沿用普通悬停的补间，避免切换时框跳变
-	setHoverTarget(hoverPath_[next], true);
+	setHoverTarget(hoverPath_[step.nextLevel], true);
 	return true;
 }
 
@@ -1495,15 +1642,16 @@ void CutMask::onHoverDwellTimer(UINT timerId)
 	if (!win || !win->hwnd || !hoverCoarse_) return;
 	if (!(hoverTarget_.right > hoverTarget_.left) || !rectContains(hoverTarget_, lastHoverQueryPos_))
 		return;
-	// 鼠标仍在动（离上次查询点超 6px）：本轮驻留期作废 —— 细化是重树遍历，只该发生在
-	// 同一点真正停稳之后，移动中的细化会被"只做最新一次"直接丢掉
+	// 鼠标大幅移动（超过 12px，与 highlight 内部的 kInsideMinMovePx=10 对齐）才作废本轮驻留；
+	// 此前阈值仅 6px，导致 7~9px 轻微漂移时既未触发重查、又把驻留细化吞掉，选框永久卡在整窗。
 	POINT cur{};
 	if (!GetCursorPos(&cur)) return;
 	ScreenToClient(win->hwnd, &cur);
-	if (std::abs(cur.x - lastHoverQueryPos_.x) > 6 || std::abs(cur.y - lastHoverQueryPos_.y) > 6)
+	if (std::abs(cur.x - lastHoverQueryPos_.x) > 12 || std::abs(cur.y - lastHoverQueryPos_.y) > 12)
 		return;
-	hoverSeq_ = HoverQuery::request(POINT{ lastHoverQueryPos_.x + win->x, lastHoverQueryPos_.y + win->y },
-		win->hwnd, true);
+	if (!rectContains(hoverTarget_, cur)) return;
+	lastHoverQueryPos_ = cur;
+	hoverSeq_ = HoverQuery::request(POINT{ cur.x + win->x, cur.y + win->y }, win->hwnd, true);
 }
 
 float CutMask::selectionDpi() const

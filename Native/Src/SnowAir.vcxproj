@@ -418,6 +418,7 @@
     <ClInclude Include="Win\cgif\cgif.h" />
     <ClInclude Include="Win\cgif\cgif_raw.h" />
     <ClInclude Include="Win\CutMask.h" />
+    <ClInclude Include="Win\HoverPickLogic.h" />
     <ClInclude Include="Win\DibUtil.h" />
     <ClInclude Include="Win\HotkeyHook.h" />
     <ClInclude Include="Win\KeyCapture.h" />

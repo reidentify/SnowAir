@@ -3406,10 +3406,17 @@ void WinCap::onWheel(POINT pos, float space)
 {
 	if (space == 0.f) return;
 	const int dir = space > 0.f ? 1 : -1;
-	// 查找元素阶段：滚轮向上放大到父元素，向下缩小到子元素
-	if (stage == CapStage::Select && !demoMode && cutMask && cutMask->wheelHover(dir)) {
-		refresh();
-		return;
+	// 查找元素阶段：按物理刻度（每格 60*dpi，取 55*dpi 容错）累积滚轮，
+	// 防止高回报率鼠标/精密触控板一拨就连续触发多次步进、直接跳成全窗口。
+	if (stage == CapStage::Select && !demoMode && cutMask) {
+		const float threshold = 55.f * (dpi > 0.f ? dpi : 1.f);
+		const int stepDir = wheelHoverAccum_.feed(space, threshold, GetTickCount64());
+		if (stepDir != 0 && cutMask->wheelHover(stepDir)) {
+			refresh();
+			return;
+		}
+		// 尚未凑满一格的微小滚轮增量直接消费，避免漏到后面的序号/微调分支
+		if (stepDir == 0 && cutMask->hoverPicked()) return;
 	}
 	// 鼠标停在属性栏的序号输入框上（未在编辑）：滚轮直接加减序号
 	if (toolSub && toolSub->wheelNumberAt(dir)) return;
@@ -3571,6 +3578,7 @@ void WinCap::onDown(POINT pos, bool isRight)
     // 按下即结束"查找元素"：作废在途查询，免得悬停高亮的结果回来再改矩形、和下面的拖框打架。
     // 查询本身不碰遮罩样式与鼠标捕获，所以这里不需要为输入做任何补救。
     if (cutMask) cutMask->cancelHoverQuery();
+    wheelHoverAccum_.reset();
     // 点码角标：开着就收、没开就开（同一个角标再点一次 = 收回）。
     // 必须放在"点到卡外就收卡"之前 —— 否则第二次点角标会先把卡收掉、再重新开一张。
     if (!isRight && !demoMode && stage == CapStage::Adjust && !hasAnnotShapes() && cutMask) {
