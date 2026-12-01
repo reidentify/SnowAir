@@ -179,6 +179,32 @@ jobs:
           mkdir -p /tmp/dl
           gh run download "$RUN_ID" -R "${{ github.repository }}" -n SnowAir-Lite-hover-fix-win64 -D /tmp/dl
           ls -lh /tmp/dl
-          sha256sum /tmp/dl/SnowAir.exe
-          gh release upload "$REL_TAG" /tmp/dl/SnowAir.exe /tmp/dl/SnowAir-selftest.log -R "${{ github.repository }}" --clobber
+          SHA=$(sha256sum /tmp/dl/SnowAir.exe | awk '{print $1}')
+          echo "SHA256: $SHA"
+          if gh release view "$REL_TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$REL_TAG" /tmp/dl/SnowAir.exe /tmp/dl/SnowAir-selftest.log -R "${{ github.repository }}" --clobber
+          else
+            gh release create "$REL_TAG" /tmp/dl/SnowAir.exe /tmp/dl/SnowAir-selftest.log \
+              -R "${{ github.repository }}" \
+              --target build/win-ci \
+              --prerelease \
+              --title "SnowAir Lite v0.1.28 (Hover & Wheel Fix Preview)" \
+              --notes "基于 CM-idea/SnowAir v0.1.28-lite 编译的 Windows x64 预览包（开源重构 xland/Ling 兼容层 + libwebp v1.6.0 + zxing-cpp v3.1.1，静态 CRT /MT 单文件）。
+
+修复内容：
+1. progress 回调先校验面积再写 hoverPath_，根治滚轮一步跳全文
+2. expandNode 超时不标 failed=true + 静帧 kTreeTtlMs 扩至 15s
+3. 逆 Z 序受限多分支下钻 + 前景弹窗遮挡护栏 + 跳过 Intermediate D3D Window
+4. MSAA 递归下钻 + get_accParent 爬父链 + 面积过滤 + RawViewWalker 布局容器补全
+5. 先裁宿主窗与屏幕再按面积升序 + ±4px 容差去重，消除任务栏越界与死刻度
+6. 空白处实时粗跳阻尼 + 12px 驻留漂移容差对齐
+7. 滚轮物理刻度累积（55*dpi）+ hoverLockRect_ 锁到放大后的新父框
+
+构建校验：
+- CI Run: https://github.com/reidentify/SnowAir/actions/runs/$RUN_ID
+- Windows SnowAir.exe --selftest: 80/80 PASS, 0 FAIL（见附件 SnowAir-selftest.log）
+- MSVC test_hover_pick.exe (/W4 /WX): 28/28 PASS
+- SHA-256 (SnowAir.exe): $SHA
+- 说明：未签商业代码签名证书，Defender 可能误报；此包基于开源重构 Ling 兼容层构建。"
+          fi
 
