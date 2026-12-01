@@ -1,0 +1,138 @@
+name: Build SnowAir (Windows x64)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - build/win-ci
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Detect MSVC Toolset & Setup MSBuild
+        id: vs
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vsVer = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion
+          Write-Host "VS Path: $vsPath"
+          Write-Host "VS Version: $vsVer"
+          $major = [int]($vsVer.Split('.')[0])
+          $toolset = if ($major -ge 18) { "v145" } else { "v143" }
+          Write-Host "Selected PlatformToolset: $toolset"
+          "toolset=$toolset" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          $msbuild = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -find "MSBuild\**\Bin\MSBuild.exe" | Select-Object -First 1
+          Write-Host "MSBuild: $msbuild"
+          "msbuild=$msbuild" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Run portable C++20 HoverPick unit tests (MSVC)
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          cmd /c "`"$vsPath\VC\Auxiliary\Build\vcvars64.bat`" && cl /std:c++20 /EHsc /W4 /WX /utf-8 /O2 Native\Tests\test_hover_pick.cpp /Fe:test_hover_pick.exe && test_hover_pick.exe"
+
+      - name: Fetch open-source dependencies (xland/Ling, libwebp, zxing-cpp)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "Native\deps" | Out-Null
+          git clone --depth 1 https://github.com/xland/Ling.git Native\deps\Ling
+          git clone --depth 1 --branch v1.6.0 https://github.com/webmproject/libwebp.git Native\deps\libwebp
+          git clone --depth 1 --branch v3.1.1 https://github.com/zxing-cpp/zxing-cpp.git Native\deps\zxing-cpp-311
+
+      - name: Apply Ling compatibility overlay
+        shell: pwsh
+        run: |
+          if (Test-Path "Native\ci\ling-compat") {
+            Copy-Item -Path "Native\ci\ling-compat\*" -Destination "Native\deps\Ling" -Recurse -Force
+            Write-Host "Applied Native\ci\ling-compat overlay."
+          } else {
+            Write-Host "No ling-compat overlay found yet."
+          }
+
+      - name: Build zxing-cpp (ZXing.lib /MT)
+        shell: pwsh
+        run: |
+          cmake -S Native\deps\zxing-cpp-311 -B Native\deps\zxing-cpp-311\build -A x64 `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
+            -DCMAKE_POLICY_DEFAULT_CMP0091=NEW `
+            -DBUILD_SHARED_LIBS=OFF `
+            -DZXING_WRITERS=OFF `
+            -DZXING_EXAMPLES=OFF `
+            -DZXING_BLACKBOX_TESTS=OFF `
+            -DZXING_UNIT_TESTS=OFF `
+            -DZXING_C_API=OFF `
+            -DZXING_EXPERIMENTAL_API=OFF
+          cmake --build Native\deps\zxing-cpp-311\build --config Release --target ZXing --parallel
+
+      - name: Build libwebp (libwebp.lib /MT)
+        shell: pwsh
+        run: |
+          cmake -S Native\deps\libwebp -B Native\deps\libwebp\build -A x64 `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
+            -DCMAKE_POLICY_DEFAULT_CMP0091=NEW `
+            -DBUILD_SHARED_LIBS=OFF `
+            -DWEBP_USE_THREAD=OFF `
+            -DWEBP_BUILD_ANIM_UTILS=OFF `
+            -DWEBP_BUILD_CWEBP=OFF `
+            -DWEBP_BUILD_DWEBP=OFF `
+            -DWEBP_BUILD_GIF2WEBP=OFF `
+            -DWEBP_BUILD_IMG2WEBP=OFF `
+            -DWEBP_BUILD_VWEBP=OFF `
+            -DWEBP_BUILD_WEBPINFO=OFF `
+            -DWEBP_BUILD_LIBWEBPMUX=OFF `
+            -DWEBP_BUILD_WEBPMUX=OFF `
+            -DWEBP_BUILD_EXTRAS=OFF
+          cmake --build Native\deps\libwebp\build --config Release --target webp --parallel
+          New-Item -ItemType Directory -Force -Path "Native\x64\Release" | Out-Null
+          $webpLib = Get-ChildItem -Path "Native\deps\libwebp\build" -Recurse -Filter "*webp*.lib" | Where-Object { $_.Name -match "^(lib)?webp\.lib$" } | Select-Object -First 1
+          Write-Host "Found webp lib: $($webpLib.FullName)"
+          Copy-Item $webpLib.FullName "Native\x64\Release\libwebp.lib" -Force
+
+      - name: Build Yoga & Ling (Release|x64 /MT)
+        shell: pwsh
+        run: |
+          $msbuild = "${{ steps.vs.outputs.msbuild }}"
+          $toolset = "${{ steps.vs.outputs.toolset }}"
+          & $msbuild Native\deps\Ling\yoga\yoga.vcxproj /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=$toolset /p:SolutionDir="$PWD\Native\deps\Ling\\" /p:OutDir="$PWD\Native\x64\Release\\" /m
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $msbuild Native\deps\Ling\Ling.vcxproj /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=$toolset /p:SolutionDir="$PWD\Native\deps\Ling\\" /p:OutDir="$PWD\Native\x64\Release\\" /m
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem Native\x64\Release\*.lib
+
+      - name: Build SnowAir.exe (Release|x64 /MT)
+        shell: pwsh
+        run: |
+          $msbuild = "${{ steps.vs.outputs.msbuild }}"
+          $toolset = "${{ steps.vs.outputs.toolset }}"
+          Copy-Item "images\About.png" "Native\Src\Res\About.png" -Force
+          & $msbuild Native\Src\SnowAir.vcxproj /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=$toolset /p:BuildProjectReferences=false /m
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item Native\x64\Release\SnowAir.exe
+
+      - name: Run SnowAir.exe --selftest on Windows
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "$PWD\Native\x64\Release\SnowAir.exe" -ArgumentList "--selftest" -Wait -PassThru
+          Write-Host "Exit code: $($p.ExitCode)"
+          if (Test-Path "Native\x64\Release\SnowAir-selftest.log") {
+            Get-Content -Encoding UTF8 "Native\x64\Release\SnowAir-selftest.log"
+          }
+          exit $p.ExitCode
+
+      - name: Upload SnowAir.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SnowAir-Lite-hover-fix-win64
+          path: |
+            Native/x64/Release/SnowAir.exe
+            Native/x64/Release/SnowAir-selftest.log
+          retention-days: 30
