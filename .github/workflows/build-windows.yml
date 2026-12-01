@@ -93,9 +93,18 @@ jobs:
             -DWEBP_BUILD_EXTRAS=OFF
           cmake --build Native\deps\libwebp\build --config Release --target webp --parallel
           New-Item -ItemType Directory -Force -Path "Native\x64\Release" | Out-Null
-          $webpLib = Get-ChildItem -Path "Native\deps\libwebp\build" -Recurse -Filter "*webp*.lib" | Where-Object { $_.Name -match "^(lib)?webp\.lib$" } | Select-Object -First 1
+          $webpLib = Get-ChildItem -Path "Native\deps\libwebp\build" -Recurse -Filter "*.lib" | Where-Object { $_.Name -match "^(lib)?webp\.lib$" } | Select-Object -First 1
+          $sharpLib = Get-ChildItem -Path "Native\deps\libwebp\build" -Recurse -Filter "*sharpyuv*.lib" | Select-Object -First 1
           Write-Host "Found webp lib: $($webpLib.FullName)"
-          Copy-Item $webpLib.FullName "Native\x64\Release\libwebp.lib" -Force
+          if ($sharpLib) {
+            Write-Host "Merging sharpyuv lib: $($sharpLib.FullName)"
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            cmd /c "`"$vsPath\VC\Auxiliary\Build\vcvars64.bat`" && lib /NOLOGO /OUT:`"$PWD\Native\x64\Release\libwebp.lib`" `"$($webpLib.FullName)`" `"$($sharpLib.FullName)`""
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Copy-Item $webpLib.FullName "Native\x64\Release\libwebp.lib" -Force
+          }
 
       - name: Build Yoga & Ling (Release|x64 /MT)
         shell: pwsh
@@ -114,7 +123,7 @@ jobs:
           $msbuild = "${{ steps.vs.outputs.msbuild }}"
           $toolset = "${{ steps.vs.outputs.toolset }}"
           Copy-Item "images\About.png" "Native\Src\Res\About.png" -Force
-          & $msbuild Native\Src\SnowAir.vcxproj /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=$toolset /p:BuildProjectReferences=false /m
+          & $msbuild Native\Src\SnowAir.vcxproj /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=$toolset /p:BuildProjectReferences=false /p:LinkLibraryDependencies=false /m
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item Native\x64\Release\SnowAir.exe
 
