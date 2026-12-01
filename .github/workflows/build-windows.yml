@@ -123,7 +123,16 @@ jobs:
           $msbuild = "${{ steps.vs.outputs.msbuild }}"
           $toolset = "${{ steps.vs.outputs.toolset }}"
           Copy-Item "images\About.png" "Native\Src\Res\About.png" -Force
-          & $msbuild Native\Src\SnowAir.vcxproj /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=$toolset /p:BuildProjectReferences=false /p:LinkLibraryDependencies=false /m
+          [xml]$proj = Get-Content -Raw -Encoding UTF8 "Native\Src\SnowAir.vcxproj"
+          $ns = New-Object System.Xml.XmlNamespaceManager($proj.NameTable)
+          $ns.AddNamespace("ms", "http://schemas.microsoft.com/developer/msbuild/2003")
+          foreach ($node in @($proj.SelectNodes("//ms:ProjectReference", $ns))) {
+            $node.ParentNode.RemoveChild($node) | Out-Null
+          }
+          $proj.Save("$PWD\Native\Src\SnowAir.vcxproj")
+          Get-ChildItem Native\x64\Release\*.lib
+          Get-ChildItem Native\deps\zxing-cpp-311\build\core\Release\*.lib
+          & $msbuild Native\Src\SnowAir.vcxproj /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=$toolset /m
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item Native\x64\Release\SnowAir.exe
 
