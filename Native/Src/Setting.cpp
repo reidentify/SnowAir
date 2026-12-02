@@ -3052,6 +3052,11 @@ void Setting::setPinBorderColor(UINT32 argb)
     save();
 }
 
+int Setting::getCaptureSelRadius() { return std::clamp(featInt(L"captureSelRadius", 0), 0, 256); }
+void Setting::setCaptureSelRadius(int v) { setFeatInt(L"captureSelRadius", std::clamp(v, 0, 256)); }
+int Setting::getCaptureLastSelRadius() { return std::clamp(featInt(L"captureLastSelRadius", 20), 1, 256); }
+void Setting::setCaptureLastSelRadius(int v) { setFeatInt(L"captureLastSelRadius", std::clamp(v, 1, 256)); }
+
 // ================ 托盘图标 ================
 bool Setting::getTrayEnabled() { return featBool(L"trayEnabled", true); }
 void Setting::setTrayEnabled(bool on) { setFeatBool(L"trayEnabled", on); }

@@ -298,6 +298,11 @@ public:
 	void setPinBorderRadius(int v);
 	UINT32 getPinBorderColor();
 	void setPinBorderColor(UINT32 argb);
+	// 截图选区圆角（信息栏里的「圆角」开关与弧度滑条，0 = 关闭，1..256 = 启用并记住上次弧度）
+	int getCaptureSelRadius();
+	void setCaptureSelRadius(int v);
+	int getCaptureLastSelRadius();
+	void setCaptureLastSelRadius(int v);
 
 	// —— 托盘图标（开关 + 样式 + 自定义路径）——
 	bool getTrayEnabled();

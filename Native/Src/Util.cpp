@@ -135,20 +135,62 @@ namespace {
 		if (FAILED(hr)) return false;
 		hr = frame->SetSize((UINT)w, (UINT)h);
 		if (FAILED(hr)) return false;
+		bool hasTransparent = false;
+		const size_t pxCount = static_cast<size_t>(w) * static_cast<size_t>(h);
+		for (size_t i = 0; i < pxCount; ++i) {
+			if (data[i * 4 + 3] < 255) { hasTransparent = true; break; }
+		}
+
 		WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
 		hr = frame->SetPixelFormat(&fmt);
 		if (FAILED(hr)) return false;
 
-		ComPtr<IWICBitmap> src;
-		hr = factory->CreateBitmapFromMemory((UINT)w, (UINT)h, GUID_WICPixelFormat32bppBGRA,
-			(UINT)w * 4, (UINT)w * 4 * (UINT)h, data, src.GetAddressOf());
-		if (FAILED(hr)) return false;
+		if (!hasTransparent) {
+			ComPtr<IWICBitmap> src;
+			hr = factory->CreateBitmapFromMemory((UINT)w, (UINT)h, GUID_WICPixelFormat32bppBGRA,
+				(UINT)w * 4, (UINT)w * 4 * (UINT)h, data, src.GetAddressOf());
+			if (FAILED(hr)) return false;
 
-		if (IsEqualGUID(fmt, GUID_WICPixelFormat32bppBGRA)) {
-			hr = frame->WriteSource(src.Get(), nullptr);
+			if (IsEqualGUID(fmt, GUID_WICPixelFormat32bppBGRA)) {
+				hr = frame->WriteSource(src.Get(), nullptr);
+			}
+			else {
+				// 编码器把像素格式改成了它支持的那种（JPEG→24bppBGR 等），先转再写
+				ComPtr<IWICFormatConverter> conv;
+				hr = factory->CreateFormatConverter(conv.GetAddressOf());
+				if (SUCCEEDED(hr))
+					hr = conv->Initialize(src.Get(), fmt, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
+				if (SUCCEEDED(hr)) hr = frame->WriteSource(conv.Get(), nullptr);
+			}
+		}
+		else if (IsEqualGUID(fmt, GUID_WICPixelFormat32bppBGRA)) {
+			// 带圆角/阴影的导出位图来自 D2D 预乘 BGRA：用 32bppPBGRA 转成直通 32bppBGRA 再编码 PNG，
+			// 保持透明四角且消除圆角弧线上的暗色锯齿边。
+			ComPtr<IWICBitmap> src;
+			hr = factory->CreateBitmapFromMemory((UINT)w, (UINT)h, GUID_WICPixelFormat32bppPBGRA,
+				(UINT)w * 4, (UINT)w * 4 * (UINT)h, data, src.GetAddressOf());
+			if (FAILED(hr)) return false;
+			ComPtr<IWICFormatConverter> conv;
+			hr = factory->CreateFormatConverter(conv.GetAddressOf());
+			if (SUCCEEDED(hr))
+				hr = conv->Initialize(src.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
+			if (SUCCEEDED(hr)) hr = frame->WriteSource(conv.Get(), nullptr);
 		}
 		else {
-			// 编码器把像素格式改成了它支持的那种（JPEG→24bppBGR 等），先转再写
+			// 无透明通道容器（JPEG / BMP）：先把预乘透明四角合成到白底，避免留出黑三角。
+			std::vector<BYTE> flat(pxCount * 4);
+			for (size_t i = 0; i < pxCount; ++i) {
+				const size_t off = i * 4;
+				const int invA = 255 - static_cast<int>(data[off + 3]);
+				flat[off + 0] = static_cast<BYTE>((std::min)(255, static_cast<int>(data[off + 0]) + invA));
+				flat[off + 1] = static_cast<BYTE>((std::min)(255, static_cast<int>(data[off + 1]) + invA));
+				flat[off + 2] = static_cast<BYTE>((std::min)(255, static_cast<int>(data[off + 2]) + invA));
+				flat[off + 3] = 255;
+			}
+			ComPtr<IWICBitmap> src;
+			hr = factory->CreateBitmapFromMemory((UINT)w, (UINT)h, GUID_WICPixelFormat32bppBGRA,
+				(UINT)w * 4, (UINT)w * 4 * (UINT)h, flat.data(), src.GetAddressOf());
+			if (FAILED(hr)) return false;
 			ComPtr<IWICFormatConverter> conv;
 			hr = factory->CreateFormatConverter(conv.GetAddressOf());
 			if (SUCCEEDED(hr))
@@ -314,14 +356,30 @@ void Util::saveToClipboard(const int w, const int h, BYTE* data)
 	bv5->bV5AlphaMask = 0xFF000000;
 	bv5->bV5CSType = LCS_sRGB;
 	bv5->bV5Intent = LCS_GM_GRAPHICS;
-	CopyMemory(pv5 + sizeof(BITMAPV5HEADER), data, imgBytes);
+	auto* dstV5 = pv5 + sizeof(BITMAPV5HEADER);
+	for (DWORD i = 0; i < imgBytes; i += 4) {
+		const BYTE a = data[i + 3];
+		if (a == 255 || a == 0) {
+			dstV5[i + 0] = data[i + 0];
+			dstV5[i + 1] = data[i + 1];
+			dstV5[i + 2] = data[i + 2];
+			dstV5[i + 3] = a;
+		}
+		else {
+			const int half = a / 2;
+			dstV5[i + 0] = static_cast<BYTE>((std::min)(255, (static_cast<int>(data[i + 0]) * 255 + half) / a));
+			dstV5[i + 1] = static_cast<BYTE>((std::min)(255, (static_cast<int>(data[i + 1]) * 255 + half) / a));
+			dstV5[i + 2] = static_cast<BYTE>((std::min)(255, (static_cast<int>(data[i + 2]) * 255 + half) / a));
+			dstV5[i + 3] = a;
+		}
+	}
 	GlobalUnlock(hDibV5);
 
 	// ---------- 3) 构造 CF_DIB（24bpp、BI_RGB、自下而上） ----------
 	// 部分老软件只认最传统的这一种 DIB：注册格式 PNG 它不查，
 	// CF_DIBV5 它不认，32bpp + BI_BITFIELDS 和 top-down 也读不了。系统虽然能从 CF_DIBV5
 	// 合成出 CF_DIB，合成出来的仍是那份带 alpha 的 32 位数据，一样不合它的要求。
-	// 所以显式再放一份最保守的：丢掉 alpha 写成 24 位，行按 4 字节对齐，自下而上排列
+	// 所以显式再放一份最保守的：把预乘透明四角合成到白底后写成 24 位，避免只认 CF_DIB 的程序贴出黑角
 	DWORD dibRowBytes = ((DWORD)w * 3 + 3) & ~3u;
 	DWORD dibImgBytes = dibRowBytes * (DWORD)h;
 	HGLOBAL hDib = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + dibImgBytes);
@@ -342,7 +400,10 @@ void Util::saveToClipboard(const int w, const int h, BYTE* data)
 		auto src = data + (size_t)row * rowBytes;                 //入参是 top-down
 		auto dst = dibPixels + (size_t)(h - 1 - row) * dibRowBytes;
 		for (int col = 0; col < w; col++) {
-			dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2];     //BGRA -> BGR
+			const int invA = 255 - static_cast<int>(src[3]);
+			dst[0] = static_cast<BYTE>((std::min)(255, static_cast<int>(src[0]) + invA));
+			dst[1] = static_cast<BYTE>((std::min)(255, static_cast<int>(src[1]) + invA));
+			dst[2] = static_cast<BYTE>((std::min)(255, static_cast<int>(src[2]) + invA));
 			src += 4;
 			dst += 3;
 		}

@@ -270,11 +270,136 @@ void testGitHubDomMultiBranchAndWheel()
 		"Bug7: damping never leaks stale elements across different windows");
 }
 
+void testVisualCardLayerRecovery()
+{
+	auto makeFrame = [](int w, int h, uint8_t b, uint8_t g, uint8_t r) {
+		std::vector<uint8_t> buf(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 255u);
+		for (int y = 0; y < h; ++y) {
+			for (int x = 0; x < w; ++x) {
+				size_t off = (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 4u;
+				buf[off + 0] = b;
+				buf[off + 1] = g;
+				buf[off + 2] = r;
+				buf[off + 3] = 255u;
+			}
+		}
+		return buf;
+	};
+	auto fillRect = [](std::vector<uint8_t>& buf, int fw, int x0, int y0, int x1, int y1,
+		uint8_t b, uint8_t g, uint8_t r) {
+		for (int y = y0; y < y1; ++y) {
+			for (int x = x0; x < x1; ++x) {
+				size_t off = (static_cast<size_t>(y) * static_cast<size_t>(fw) + static_cast<size_t>(x)) * 4u;
+				buf[off + 0] = b;
+				buf[off + 1] = g;
+				buf[off + 2] = r;
+				buf[off + 3] = 255u;
+			}
+		}
+	};
+
+	// Scenario 12: Chrome chrome://downloads (1024x65) — 1px window border + #202124 canvas + heading + #292a2d card
+	{
+		const int W = 1024, H = 65;
+		auto buf = makeFrame(W, H, 36, 33, 32); // BGRA for RGB(32,33,36)
+		fillRect(buf, W, 0, 0, 1, H, 53, 51, 50);         // 1px browser frame border at x=0
+		fillRect(buf, W, 361, 15, 390, 23, 210, 210, 210); // "昨天" heading
+		fillRect(buf, W, 361, 30, 663, 64, 45, 42, 41);    // #292a2d centered card surface
+		fillRect(buf, W, 410, 42, 560, 50, 230, 160, 100); // filename link text
+
+		BgFrameView view{ buf.data(), W, H, W * 4, 100, 200 };
+		const Box rowBox{ 100, 200, 1124, 265 };
+		const Box textLeaf{ 510, 242, 660, 250 };
+		const Box winBox{ 100, 120, 1124, 920 };
+		const Box mon{ 0, 0, 1920, 1080 };
+		const Pt cursorOnText{ 560, 246 };
+
+		const auto enriched = enrichPathWithVisualCards({ textLeaf, rowBox, winBox }, view, cursorOnText);
+		const auto ladder = clipAndNormalizePath(enriched, mon, cursorOnText);
+		// Expected: [textLeaf, card(302x34), content(302x49), row(1024x65), win]
+		check(ladder.size() == 5,
+			"VisualCard(Downloads): injects BOTH inner card and heading+card layers between text and full-width row");
+		if (ladder.size() == 5) {
+			check(equal(ladder[0], textLeaf), "VisualCard(Downloads): level 0 stays textLeaf");
+			check(width(ladder[1]) == 302 && height(ladder[1]) == 34,
+				"VisualCard(Downloads): level 1 recovers exact 302x34 centered card");
+			check(width(ladder[2]) == 302 && height(ladder[2]) == 49,
+				"VisualCard(Downloads): level 2 recovers 302x49 heading+card block");
+			check(equal(ladder[3], rowBox), "VisualCard(Downloads): level 3 preserves original 1024x65 UIA row");
+		}
+
+		// Cursor on card background (no text leaf from UIA) -> immediately snaps to 302x34 card!
+		const Pt cursorOnCardBg{ 680, 246 };
+		const auto bgEnriched = enrichPathWithVisualCards({ rowBox, winBox }, view, cursorOnCardBg);
+		const auto bgLadder = clipAndNormalizePath(bgEnriched, mon, cursorOnCardBg);
+		check(!bgLadder.empty() && width(bgLadder.front()) == 302 && height(bgLadder.front()) == 34,
+			"VisualCard(Downloads): hovering blank card background snaps straight to 302x34 card");
+
+		// Cursor out on dark left margin (x=180 in screen -> x=80 in frame) -> must NOT snap to centered card!
+		const Pt cursorOnMargin{ 180, 246 };
+		const auto marginCards = probeVisualCardBoxes(view, rowBox, cursorOnMargin);
+		check(marginCards.empty(),
+			"VisualCard(Downloads): cursor in empty side margin does not emit centered card");
+	}
+
+	// Scenario 13: GitHub Releases (1024x442) — same #0d1117 fill inside bordered Box with internal blank gaps!
+	{
+		const int W = 1024, H = 442;
+		auto buf = makeFrame(W, H, 23, 17, 13); // BGRA for RGB(13,17,23)
+		fillRect(buf, W, 0, 0, 1, H, 42, 38, 36);          // 1px browser frame border
+		fillRect(buf, W, 244, 2, 322, 8, 160, 140, 120);   // "Releases / tag" breadcrumb
+		// 1px bordered GitHub Release Box at [243..781, 23..442]
+		fillRect(buf, W, 243, 23, 781, 24, 61, 54, 48);    // top border
+		fillRect(buf, W, 243, 441, 781, 442, 61, 54, 48);  // bottom border
+		fillRect(buf, W, 243, 23, 244, 442, 61, 54, 48);   // 1px left border
+		fillRect(buf, W, 780, 23, 781, 442, 61, 54, 48);   // 1px right border
+		// Sparse paragraphs inside box with 20px blank vertical gaps between them
+		fillRect(buf, W, 270, 50, 620, 70, 220, 220, 220);
+		fillRect(buf, W, 270, 140, 680, 165, 200, 200, 200);
+		fillRect(buf, W, 270, 280, 700, 310, 200, 200, 200);
+
+		BgFrameView view{ buf.data(), W, H, W * 4, 0, 0 };
+		const Box mainBox{ 0, 0, W, H };
+		const Pt cursorInBoxGap{ 512, 200 }; // inside blank paragraph gap within bordered card!
+		const auto cards = probeVisualCardBoxes(view, mainBox, cursorInBoxGap);
+		bool foundContent = false, foundCard = false;
+		for (const Box& c : cards) {
+			if (c.left == 243 && c.right == 781 && c.top == 2 && c.bottom == 442) foundContent = true;
+			if (c.left == 243 && c.right == 781 && c.top == 23 && c.bottom == 442) foundCard = true;
+		}
+		check(foundContent && foundCard,
+			"VisualCard(GitHub Releases): 1px side borders prevent splitting internal paragraph gaps while cleanly splitting breadcrumb");
+	}
+
+	// Scenario 14: Negative tests — asymmetric sidebar & full-width content must NOT be trimmed
+	{
+		const int W = 1024, H = 300;
+		auto buf = makeFrame(W, H, 30, 30, 30);
+		fillRect(buf, W, 0, 0, 240, H, 20, 20, 20);      // darker left sidebar (asymmetric L vs R bg!)
+		fillRect(buf, W, 320, 40, 700, 260, 80, 80, 80); // content block
+		BgFrameView view{ buf.data(), W, H, W * 4, 0, 0 };
+		const auto cards = probeVisualCardBoxes(view, Box{ 0, 0, W, H }, Pt{ 500, 150 });
+		check(cards.empty(),
+			"VisualCard(Negative): asymmetric left/right margin colors never trigger false trim");
+	}
+	{
+		const int W = 1024, H = 200;
+		auto buf = makeFrame(W, H, 30, 30, 30);
+		fillRect(buf, W, 10, 10, 1014, 190, 80, 80, 80); // > 90% full-width content
+		BgFrameView view{ buf.data(), W, H, W * 4, 0, 0 };
+		const auto cards = probeVisualCardBoxes(view, Box{ 0, 0, W, H }, Pt{ 500, 100 });
+		check(cards.empty(),
+			"VisualCard(Negative): full-width (>90%) container never triggers redundant trim");
+	}
+}
+
 } // namespace
 
 int main()
 {
 	testGitHubDomMultiBranchAndWheel();
+	testVisualCardLayerRecovery();
 	std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
+
