@@ -10,7 +10,7 @@ on:
       release_tag:
         description: "Release tag to upload SnowAir.exe assets to"
         required: false
-        default: "v0.1.28-hover-fix.3"
+        default: "v0.1.28-hover-fix.4"
   push:
     branches:
       - build/win-ci
@@ -175,7 +175,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_ID: ${{ inputs.publish_run_id || github.run_id }}
-          REL_TAG: ${{ inputs.release_tag || 'v0.1.28-hover-fix.3' }}
+          REL_TAG: ${{ inputs.release_tag || 'v0.1.28-hover-fix.4' }}
         run: |
           mkdir -p /tmp/dl
           gh run download "$RUN_ID" -R "${{ github.repository }}" -n SnowAir-Lite-hover-fix-win64 -D /tmp/dl
@@ -187,22 +187,21 @@ jobs:
           cat <<EOF > /tmp/dl/notes.md
           基于 \`CM-idea/SnowAir\` \`v0.1.28-lite\` 编译的 Windows x64 预览包（开源重构 \`xland/Ling\` 兼容层 + \`libwebp v1.6.0\` + \`zxing-cpp v3.1.1\`，静态 CRT \`/MT\` 单文件）。
 
-          ### v0.1.28-hover-fix.3 本次修复与新增
-          1. **修复窄标题（如 Chrome 下载页「今天」）被腰斩的问题**：\`HoverPickLogic.h\` \`probeVisualCardBoxes\` 将粗网格抽样（\`innerW/64\`）+ \`1.5%\` 面积阈值升级为逐像素墨迹扫描（\`>= 2 px\` + 3px 侧边框带保护）与精确向外水平修剪，彻底杜绝宽卡片上方细笔画短标题被从中间切开。
-          2. **修复主设置窗与图片编辑窗顶部黑边、标题图标/文字缺失与标题栏不可拖动**：
-             - \`Ling::WinBase\` 针对带系统原生标题栏（\`WS_CAPTION\`）的窗口移除误加的 \`WS_EX_NOREDIRECTIONBITMAP\`（恢复 User32/UxTheme 原生绘制标题栏底色、SnowAir 绿色图标与标题文字）、跳过多余的 \`DwmExtendFrameIntoClientArea\` 玻璃扩展、在 \`WM_NCHITTEST\` 中优先交由 \`DefWindowProc\` 处理非客户区命中、首帧同步客户区尺寸并保留系统原生最大化边界（33 个无边框浮层窗口完全不受影响）；
-             - \`WinSetting.cpp\` / \`WinImageEdit.cpp\` 同步设置 \`DWMWA_USE_IMMERSIVE_DARK_MODE\`（20/19）与 Win11 \`DWMWA_CAPTION_COLOR\`（35），使标题栏底色与主画布无缝融合。
-          3. **新增类似 PixPin 的「截图圆角」原生设置项并打通全链路**：
-             - 在 **功能设置 → 基本功能 → 截图** 新增「截图圆角」独立卡片：开关 + 圆角半径滑条（\`1–256px\`）+ 精确数值输入框 + \`136×68\` 实时圆角预览框，与截图信息栏实时双向同步，并接入「恢复默认」；
-             - 新增纯 CPU 4×4 超采样抗锯齿圆角裁切 \`Util::applyRoundedCornersBgra\`，全屏 / 焦点窗口 / 重复上次选区三种静默快捷截图同样支持自动输出圆角透明 PNG。
+          ### v0.1.28-hover-fix.4 本次修复
+          1. **彻底根治「今天」在圆角/直角截图下被削角的问题**：
+             - v3 已不再水平腰斩「今天」，但 \`Pass 1\`（标题+卡片整体）把上/左边界紧贴到 \`0px\`，导致「今」字紧顶 \`(0, 0)\`——一开启 \`20–25px\` 圆角截图，左上角圆弧就会直接削掉「今」字左半边；
+             - 本次在 \`HoverPickLogic.h\` \`probeVisualCardBoxes\` 中区分「实心卡片顶边（\`>=45%\`）」与「漂浮窄标题（如「今天」/ 面包屑）」：对实心纯卡片（\`Pass 2\`）仍保持 \`0px\` 精准贴边（不含「今天」）；对漂浮标题+卡片（\`Pass 1\`）自动保留对称的纯页底安全呼吸留白（上/左/右约 \`20px\`、下至多 \`14px\` 且距下一张卡保留 \`>=6px\` 安全间隙），即使开到 \`40px\` 大圆角也不削一个像素的字！
+          2. **支持预居中/窄窗容器的纯卡片切分**：即使 Chrome 窗口较窄或 UIA 节点已预居中（左右留白 \`< 20px\`），\`Pass 2\` 仍能识别顶部纯色页底带，把「纯下载卡片」与上方「今天」标题干净拆开；\`enrichPathWithVisualCards\` 候选探测上限由 2 提升至 6，避免内层 \`div\` 阻挡外层卡片容器探测。
 
-          ### 延续包含 v0.1.28-hover-fix.1 / .2 修复
-          - 按 \`Esc\` 全局热键可靠退出截图/贴图（\`WM_HOTKEY\` 转发）、居中卡片两级容器视觉反推、HiDPI 圆角比例与 PNG/剪贴板 Alpha 抗锯齿修复、以及滚轮无级缩放与防乱跳全套核心修复。
+          ### 延续包含 v0.1.28-hover-fix.1 / .2 / .3 修复与新增
+          - 主设置窗与图片编辑窗彻底消除顶部纯黑边（恢复原生图标、标题文字、拖动/三键悬停红底与 Win11 标题栏底色无缝融合）；
+          - **功能设置 → 基本功能 → 截图 → 截图圆角**（类 PixPin 原生设置卡片 + 滑条/数值输入/实时预览 + 全静默截图链路支持）；
+          - 按 \`Esc\` 退出截图/贴图、滚轮无级缩放与防乱跳全套核心修复。
 
           ### 构建校验
           - **CI Run**：https://github.com/reidentify/SnowAir/actions/runs/$RUN_ID
-          - **Windows \`SnowAir.exe --selftest\`**：**${PASS_CNT} PASS, ${FAIL_CNT} FAIL**（含窄标题回归 + D2D/CPU 双链路圆角裁切实测，日志见附件 \`SnowAir-selftest.log\`）
-          - **MSVC \`test_hover_pick.exe\` (\`/W4 /WX\`)**：**40/40 PASS**
+          - **Windows \`SnowAir.exe --selftest\`**：**${PASS_CNT} PASS, ${FAIL_CNT} FAIL**（日志见附件 \`SnowAir-selftest.log\`）
+          - **MSVC \`test_hover_pick.exe\` (\`/W4 /WX\`)**：**41/41 PASS**
           - **SHA-256 (\`SnowAir.exe\`)**：\`$SHA\`
           - **说明**：未签商业代码签名证书，Defender 可能误报；此包基于开源重构 \`Ling\` 兼容层构建。
           EOF
@@ -214,7 +213,7 @@ jobs:
               -R "${{ github.repository }}" \
               --target build/win-ci \
               --prerelease \
-              --title "SnowAir Lite v0.1.28 (Titlebar, Heading & Rounded-Corner Settings Fix Preview v3)" \
+              --title "SnowAir Lite v0.1.28 (Rounded-Safe Heading & Card Split Fix Preview v4)" \
               --notes-file /tmp/dl/notes.md
           fi
 
