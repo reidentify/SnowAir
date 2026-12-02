@@ -829,8 +829,8 @@ int RunSelfTest()
 				{ Box{ 0, 0, W, H } }, view, Pt{ 512, 45 });
 			const auto visPath = clipAndNormalizePath(enriched, Box{ 0, 0, W, H }, Pt{ 512, 45 });
 			check(visPath.size() == 3 && width(visPath[0]) == 302 && height(visPath[0]) == 34
-				&& width(visPath[1]) == 302 && height(visPath[1]) == 49,
-				L"HoverPick::enrichPathWithVisualCards 视觉补全居中卡片与标题+卡片两级容器");
+				&& visPath[1].left <= 345 && visPath[1].right >= 679 && visPath[1].top <= 5 && visPath[1].bottom >= 64,
+				L"HoverPick::enrichPathWithVisualCards 视觉补全居中卡片与带呼吸留白的标题+卡片两级容器");
 		}
 	}
 
@@ -893,7 +893,7 @@ int RunSelfTest()
 		check(d2dRoundOk, L"D2D 圆角导出裁切：四角透明 alpha=0 且中心像素 alpha=255");
 	}
 
-	// —— 窄标题（"今天" 顶笔 4px/1021px）精确像素扫描回归 ——
+	// —— 窄标题（"今天" 顶笔 4px/1021px）呼吸留白保护 + 预居中容器纯卡片切分回归 ——
 	{
 		using namespace HoverPick;
 		const int W = 1920, H = 240;
@@ -911,14 +911,19 @@ int RunSelfTest()
 		fill(451, 28, 493, 38, 220, 220, 220);
 		fill(450, 67, 1471, 214, 45, 42, 41);
 		BgFrameView view{ buf.data(), W, H, W * 4, 0, 0 };
-		const auto cards = probeVisualCardBoxes(view, Box{ 0, 0, W, H }, Pt{ 900, 140 });
-		bool pureCard = false, intactHeading = false;
+		const auto cards = probeVisualCardBoxes(view, Box{ 0, 0, W, 214 }, Pt{ 900, 140 });
+		bool pureCard = false, paddedHeading = false;
 		for (const Box& c : cards) {
 			if (c.left == 450 && c.right == 1471 && c.top == 67 && c.bottom == 214) pureCard = true;
-			if (c.left == 450 && c.right == 1471 && c.top == 20 && c.bottom == 214) intactHeading = true;
+			if (c.left <= 434 && c.right >= 1487 && c.top <= 4 && c.bottom >= 214) paddedHeading = true;
 		}
-		check(pureCard && intactHeading,
-			L"HoverPick::probeVisualCardBoxes 窄标题顶笔完整保留（不腰斩）且卡片独立分层");
+		const auto preCards = probeVisualCardBoxes(view, Box{ 450, 0, 1471, 214 }, Pt{ 900, 140 });
+		bool prePureCard = false;
+		for (const Box& c : preCards) {
+			if (c.left == 450 && c.right == 1471 && c.top == 67 && c.bottom == 214) prePureCard = true;
+		}
+		check(pureCard && paddedHeading && prePureCard,
+			L"HoverPick::probeVisualCardBoxes 窄标题保留安全呼吸留白（圆角不裁字）且预居中容器仍切出纯卡片");
 	}
 
 	// —— CPU 静默截图圆角裁切（Util::applyRoundedCornersBgra）验证 ——
