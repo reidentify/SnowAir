@@ -10,7 +10,7 @@ on:
       release_tag:
         description: "Release tag to upload SnowAir.exe assets to"
         required: false
-        default: "v0.1.28-hover-fix.2"
+        default: "v0.1.28-hover-fix.3"
   push:
     branches:
       - build/win-ci
@@ -175,7 +175,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_ID: ${{ inputs.publish_run_id || github.run_id }}
-          REL_TAG: ${{ inputs.release_tag || 'v0.1.28-hover-fix.2' }}
+          REL_TAG: ${{ inputs.release_tag || 'v0.1.28-hover-fix.3' }}
         run: |
           mkdir -p /tmp/dl
           gh run download "$RUN_ID" -R "${{ github.repository }}" -n SnowAir-Lite-hover-fix-win64 -D /tmp/dl
@@ -187,22 +187,22 @@ jobs:
           cat <<EOF > /tmp/dl/notes.md
           基于 \`CM-idea/SnowAir\` \`v0.1.28-lite\` 编译的 Windows x64 预览包（开源重构 \`xland/Ling\` 兼容层 + \`libwebp v1.6.0\` + \`zxing-cpp v3.1.1\`，静态 CRT \`/MT\` 单文件）。
 
-          ### v0.1.28-hover-fix.2 本次修复
-          1. **修复按 \`Esc\` 无法退出截图/贴图**：\`Ling::WinBase::winProc\` 补齐 \`WM_HOTKEY\` 转发到 \`onKeyDown(HIWORD(lParam))\`，修复 \`CaptureEsc::claim\` 注册全局 \`VK_ESCAPE\` 热键后消息被 \`DefWindowProc\` 吞掉的问题。
-          2. **补全 Chromium/Shadow DOM 居中卡片缺失层级（超越 PixPin）**：\`HoverPickLogic.h\` / \`CutMask.cpp\` / \`WinCap.cpp\` 基于冻结桌面的只读 BGRA 像素反推左右留白一致的居中卡片（如 Chrome \`chrome://downloads\` 卡片、GitHub Releases 带 1px 边框卡片），自动注入「纯卡片」与「标题+卡片」两级中间框，滚轮缩放与悬停精准贴合卡片本体。
-          3. **修复圆角截图 HiDPI 比例、PNG/剪贴板 Alpha 与持久化记忆**：
-             - \`CutMask::applyExportEffects\` 补上 \`* selectionDpi()\` 与 \`SetTransform(Identity)\`，导出圆角与高分屏预览 1:1 一致；
-             - \`Util.cpp\` 修复 D2D 预乘 BGRA 导出 PNG 的抗锯齿暗边（\`PBGRA -> BGRA\`）、\`CF_DIBV5\` 反预乘、以及 24 位 \`CF_DIB\` / JPEG / BMP 透明四角白底合成（彻底告别黑三角）；
-             - 记住截图顶部信息栏里的「圆角」开关与弧度滑条数值（\`Setting::getCaptureSelRadius\`），下次截图自动沿用；
-             - 还原 \`Ling::Slider\` 轨道粗细 \`4px\` 与滑块半径 \`7px\`（修复设置页与工具栏滑条过细问题）。
+          ### v0.1.28-hover-fix.3 本次修复与新增
+          1. **修复窄标题（如 Chrome 下载页「今天」）被腰斩的问题**：\`HoverPickLogic.h\` \`probeVisualCardBoxes\` 将粗网格抽样（\`innerW/64\`）+ \`1.5%\` 面积阈值升级为逐像素墨迹扫描（\`>= 2 px\` + 3px 侧边框带保护）与精确向外水平修剪，彻底杜绝宽卡片上方细笔画短标题被从中间切开。
+          2. **修复主设置窗与图片编辑窗顶部黑边、标题图标/文字缺失与标题栏不可拖动**：
+             - \`Ling::WinBase\` 针对带系统原生标题栏（\`WS_CAPTION\`）的窗口移除误加的 \`WS_EX_NOREDIRECTIONBITMAP\`（恢复 User32/UxTheme 原生绘制标题栏底色、SnowAir 绿色图标与标题文字）、跳过多余的 \`DwmExtendFrameIntoClientArea\` 玻璃扩展、在 \`WM_NCHITTEST\` 中优先交由 \`DefWindowProc\` 处理非客户区命中、首帧同步客户区尺寸并保留系统原生最大化边界（33 个无边框浮层窗口完全不受影响）；
+             - \`WinSetting.cpp\` / \`WinImageEdit.cpp\` 同步设置 \`DWMWA_USE_IMMERSIVE_DARK_MODE\`（20/19）与 Win11 \`DWMWA_CAPTION_COLOR\`（35），使标题栏底色与主画布无缝融合。
+          3. **新增类似 PixPin 的「截图圆角」原生设置项并打通全链路**：
+             - 在 **功能设置 → 基本功能 → 截图** 新增「截图圆角」独立卡片：开关 + 圆角半径滑条（\`1–256px\`）+ 精确数值输入框 + \`136×68\` 实时圆角预览框，与截图信息栏实时双向同步，并接入「恢复默认」；
+             - 新增纯 CPU 4×4 超采样抗锯齿圆角裁切 \`Util::applyRoundedCornersBgra\`，全屏 / 焦点窗口 / 重复上次选区三种静默快捷截图同样支持自动输出圆角透明 PNG。
 
-          ### 延续包含 v0.1.28-hover-fix.1 修复
-          - \`progress\` 先验面积再写 \`hoverPath_\`、\`expandNode\` 超时不毒化、逆 Z 序多分支下钻 + 前景护栏、MSAA 爬父链 + \`RawViewWalker\`、先裁窗/屏再去重、空白处实时粗跳阻尼、滚轮物理刻度累积与锁新父框。
+          ### 延续包含 v0.1.28-hover-fix.1 / .2 修复
+          - 按 \`Esc\` 全局热键可靠退出截图/贴图（\`WM_HOTKEY\` 转发）、居中卡片两级容器视觉反推、HiDPI 圆角比例与 PNG/剪贴板 Alpha 抗锯齿修复、以及滚轮无级缩放与防乱跳全套核心修复。
 
           ### 构建校验
           - **CI Run**：https://github.com/reidentify/SnowAir/actions/runs/$RUN_ID
-          - **Windows \`SnowAir.exe --selftest\`**：**${PASS_CNT} PASS, ${FAIL_CNT} FAIL**（含 D2D 圆角裁切实测，日志见附件 \`SnowAir-selftest.log\`）
-          - **MSVC \`test_hover_pick.exe\` (\`/W4 /WX\`)**：**38/38 PASS**
+          - **Windows \`SnowAir.exe --selftest\`**：**${PASS_CNT} PASS, ${FAIL_CNT} FAIL**（含窄标题回归 + D2D/CPU 双链路圆角裁切实测，日志见附件 \`SnowAir-selftest.log\`）
+          - **MSVC \`test_hover_pick.exe\` (\`/W4 /WX\`)**：**40/40 PASS**
           - **SHA-256 (\`SnowAir.exe\`)**：\`$SHA\`
           - **说明**：未签商业代码签名证书，Defender 可能误报；此包基于开源重构 \`Ling\` 兼容层构建。
           EOF
@@ -214,7 +214,7 @@ jobs:
               -R "${{ github.repository }}" \
               --target build/win-ci \
               --prerelease \
-              --title "SnowAir Lite v0.1.28 (Hover, Esc & Rounded-Corner Fix Preview v2)" \
+              --title "SnowAir Lite v0.1.28 (Titlebar, Heading & Rounded-Corner Settings Fix Preview v3)" \
               --notes-file /tmp/dl/notes.md
           fi
 

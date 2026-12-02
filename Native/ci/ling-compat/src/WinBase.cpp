@@ -78,6 +78,9 @@ namespace Ling {
 	void WinBase::enableShadow()
 	{
 		if (!hwnd) return;
+		// 带系统原生标题栏（WS_OVERLAPPEDWINDOW / WS_CAPTION）的窗口自带 DWM 阴影与边框；
+		// 再调 DwmExtendFrameIntoClientArea({1,1,1,1}) + DWMWA_ALLOW_NCPAINT 会在标题栏下方产生 1px 玻璃接缝。
+		if ((GetWindowLongPtr(hwnd, GWL_STYLE) & WS_CAPTION) == WS_CAPTION) return;
 		MARGINS margins = { 1,1,1,1 };
 		DwmExtendFrameIntoClientArea(hwnd, &margins);
 		int value = 2;
@@ -177,8 +180,22 @@ namespace Ling {
 	{
 		auto hIns = GetModuleHandle(nullptr);
 		auto cls = getWinClsName(hIns);
-		hwnd = CreateWindowEx(WS_EX_NOREDIRECTIONBITMAP | exStyle, cls.data(), title.data(), style, x, y, static_cast<int>(w), static_cast<int>(h), NULL, NULL, hIns, NULL);
+		// 带系统原生标题栏的窗口（WinSetting / WinImageEdit）不能加 WS_EX_NOREDIRECTIONBITMAP：
+		// 去掉重定向位图会让 User32/UxTheme 无法绘制标题栏底色、应用图标与标题文字，顶部只剩纯黑条 + DWM 三键。
+		// DirectComposition 目标（Layer 2）始终合成在 HWND GDI 客户区之上并裁剪在客户区内，不影响原生标题栏。
+		const bool hasNativeCaption = (style & WS_CAPTION) == WS_CAPTION;
+		const DWORD finalExStyle = hasNativeCaption ? exStyle : (WS_EX_NOREDIRECTIONBITMAP | exStyle);
+		hwnd = CreateWindowEx(finalExStyle, cls.data(), title.data(), style, x, y, static_cast<int>(w), static_cast<int>(h), NULL, NULL, hIns, NULL);
 		SetWindowLongPtr(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+		if (hasNativeCaption && hwnd) {
+			// CreateWindowEx 的初始 WM_SIZE 在 GWLP_USERDATA 挂载前发出；
+			// 这里同步客户区物理尺寸，保证首帧 layout() 与后续 WM_SIZE 口径一致、底部不裁切。
+			RECT rc{};
+			if (GetClientRect(hwnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+				w = static_cast<float>(rc.right - rc.left);
+				h = static_cast<float>(rc.bottom - rc.top);
+			}
+		}
 		auto interop = compositor.as<ABI::Windows::UI::Composition::Desktop::ICompositorDesktopInterop>();
 		auto r = reinterpret_cast<ABI::Windows::UI::Composition::Desktop::IDesktopWindowTarget**>(winrt::put_abi(winTarget));
 		interop->CreateDesktopWindowTarget(hwnd, false, r);
@@ -208,13 +225,17 @@ namespace Ling {
 
 	void WinBase::onMinMaxInfo(MINMAXINFO* mmi)
 	{
-		RECT workAreaRect;
-		BOOL getWorkAreaSuccess = SystemParametersInfo(SPI_GETWORKAREA, 0, &workAreaRect, 0);
-		(void)getWorkAreaSuccess;
-		mmi->ptMaxPosition.x = workAreaRect.left;
-		mmi->ptMaxPosition.y = workAreaRect.top;
-		mmi->ptMaxSize.x = workAreaRect.right - workAreaRect.left;
-		mmi->ptMaxSize.y = workAreaRect.bottom - workAreaRect.top;
+		// 原生标题栏窗口交由系统按当前显示器计算最大化尺寸（自动扣掉隐形边框）；
+		// 仅无边框 WS_POPUP 窗口需要手工对齐 SPI_GETWORKAREA。
+		if (!hwnd || (GetWindowLongPtr(hwnd, GWL_STYLE) & WS_CAPTION) != WS_CAPTION) {
+			RECT workAreaRect;
+			BOOL getWorkAreaSuccess = SystemParametersInfo(SPI_GETWORKAREA, 0, &workAreaRect, 0);
+			(void)getWorkAreaSuccess;
+			mmi->ptMaxPosition.x = workAreaRect.left;
+			mmi->ptMaxPosition.y = workAreaRect.top;
+			mmi->ptMaxSize.x = workAreaRect.right - workAreaRect.left;
+			mmi->ptMaxSize.y = workAreaRect.bottom - workAreaRect.top;
+		}
 		mmi->ptMinTrackSize.x = static_cast<LONG>(minW);
 		mmi->ptMinTrackSize.y = static_cast<LONG>(minH);
 	}
@@ -257,11 +278,17 @@ namespace Ling {
 			return self->paint();
 		}
 		else if (msg == WM_SHOWWINDOW) {
-			if (wParam == TRUE) {
+			if (wParam == TRUE && (GetWindowLongPtr(hwnd, GWL_STYLE) & WS_CAPTION) != WS_CAPTION) {
 				return 1;
 			}
 		}
 		else if (msg == WM_NCHITTEST) {
+			// 原生标题栏窗口先交给 DefWindowProc 处理标题栏拖动/最小化/最大化/关闭/顶部缩放等非客户区命中，
+			// 落在客户区（HTCLIENT）时再交给子类 onHitTest。
+			if ((GetWindowLongPtr(hwnd, GWL_STYLE) & WS_CAPTION) == WS_CAPTION) {
+				const LRESULT hit = DefWindowProc(hwnd, msg, wParam, lParam);
+				if (hit != HTCLIENT) return hit;
+			}
 			return self->onHitTest({ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) });
 		}
 		else if (msg == WM_SETCURSOR) {
