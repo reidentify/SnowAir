@@ -580,11 +580,38 @@ inline std::vector<Box> probeVisualCardBoxes(
 			break;
 		}
 	}
-	const long trimR = trimRInc + 1;
+	long trimR = trimRInc + 1;
 	const long leftMargin = trimL - x0;
 	const long rightMargin = x1 - trimR;
-	const long innerW = trimR - trimL;
+	long innerW = trimR - trimL;
 	if (leftMargin < 20 || rightMargin < 20 || innerW < 60 || innerW * 10 > w * 9) return out;
+
+	// 像素级向外微调左右边界：防止窄标题（如长列表顶部仅 20px 高的"今天"）被粗采样列裁掉 1~2px
+	auto colHasInkExact = [&](long x, Rgb bg) -> bool {
+		int hits = 0;
+		for (long y = y0; y < y1; ++y) {
+			if (colorDiff(pixelAt(x, y), bg) > kTol) {
+				if (++hits >= 2) return true;
+			}
+		}
+		return false;
+	};
+	const long minTrimL = x0 + inset + 1;
+	const long maxTrimR = x1 - inset - 1;
+	long refTrimL = trimL;
+	for (int step = 0; step < 32 && refTrimL > minTrimL; ++step) {
+		if (!colHasInkExact(refTrimL - 1, bgL)) break;
+		--refTrimL;
+	}
+	long refTrimR = trimR;
+	for (int step = 0; step < 32 && refTrimR < maxTrimR; ++step) {
+		if (!colHasInkExact(refTrimR, bgR)) break;
+		++refTrimR;
+	}
+	trimL = refTrimL;
+	trimR = refTrimR;
+	innerW = trimR - trimL;
+	if ((trimL - x0) < 20 || (x1 - trimR) < 20 || innerW < 60 || innerW * 10 > w * 9) return out;
 	if (cx < trimL || cx >= trimR) return out;
 
 	const long stepX = (std::max)(1L, innerW / 64);
@@ -593,33 +620,42 @@ inline std::vector<Box> probeVisualCardBoxes(
 	for (long x = trimL; x < trimR; x += stepX) xs.push_back(x);
 	if (xs.empty()) return out;
 
-	std::vector<float> rowRatio(static_cast<size_t>(h), 0.f);
-	std::vector<uint8_t> rowEdge(static_cast<size_t>(h), 0);
+	// 精确逐像素判空：一行内只要有 >=2 个非底色像素（或左右 3px 边带有 1px 卡片边框），就绝不当作空行。
+	// 彻底避免宽卡片（如 1022px）顶部的窄标题（"今天"仅 42px 宽、上部笔画仅 0.4%~1.3%）被比例阈值腰斩。
 	const long leftEdgeEnd = (std::min)(trimR, trimL + 3);
 	const long rightEdgeStart = (std::max)(trimL, trimR - 3);
-
-	for (long i = 0; i < h; ++i) {
-		const long y = y0 + i;
+	auto rowHasInkExact = [&](long y) -> bool {
+		for (long x = trimL; x < leftEdgeEnd; ++x) {
+			if (colorDiff(pixelAt(x, y), bgL) > kTol) return true;
+		}
+		for (long x = rightEdgeStart; x < trimR; ++x) {
+			if (colorDiff(pixelAt(x, y), bgR) > kTol) return true;
+		}
+		int hits = 0;
+		for (long x = trimL; x < trimR; ++x) {
+			if (colorDiff(pixelAt(x, y), bgL) > kTol) {
+				if (++hits >= 2) return true;
+			}
+		}
+		return false;
+	};
+	auto rowDenseRatio = [&](long y) -> float {
 		size_t diff = 0;
 		for (long x : xs) {
 			if (colorDiff(pixelAt(x, y), bgL) > kTol) ++diff;
 		}
-		rowRatio[static_cast<size_t>(i)] = static_cast<float>(diff) / static_cast<float>(xs.size());
-		bool hasEdge = false;
-		for (long x = trimL; x < leftEdgeEnd && !hasEdge; ++x) {
-			if (colorDiff(pixelAt(x, y), bgL) > kTol) hasEdge = true;
-		}
-		for (long x = rightEdgeStart; x < trimR && !hasEdge; ++x) {
-			if (colorDiff(pixelAt(x, y), bgR) > kTol) hasEdge = true;
-		}
-		rowEdge[static_cast<size_t>(i)] = hasEdge ? 1u : 0u;
-	}
-
-	auto isBlankRow = [&](long i) -> bool {
-		return rowRatio[static_cast<size_t>(i)] <= 0.015f && rowEdge[static_cast<size_t>(i)] == 0;
+		return static_cast<float>(diff) / static_cast<float>(xs.size());
 	};
 
-	// Pass 1：裁剪上下纯底色留白，保留居中内容区（含标题/面包屑 + 卡片）
+	std::vector<uint8_t> rowInk(static_cast<size_t>(h), 0);
+	for (long i = 0; i < h; ++i) {
+		rowInk[static_cast<size_t>(i)] = rowHasInkExact(y0 + i) ? 1u : 0u;
+	}
+	auto isBlankRow = [&](long i) -> bool {
+		return rowInk[static_cast<size_t>(i)] == 0;
+	};
+
+	// Pass 1：从外向内精确裁剪纯底色留白，完整保留窄标题 + 卡片整体（零裁字）
 	long top1 = 0;
 	while (top1 < h && isBlankRow(top1)) ++top1;
 	long bot1 = h;
@@ -671,11 +707,11 @@ inline std::vector<Box> probeVisualCardBoxes(
 
 		bool topDense = false;
 		for (long i = cTop; i < (std::min)(cBot, cTop + 4); ++i) {
-			if (rowRatio[static_cast<size_t>(i)] >= 0.45f) { topDense = true; break; }
+			if (rowDenseRatio(y0 + i) >= 0.45f) { topDense = true; break; }
 		}
 		bool botDense = false;
 		for (long i = (std::max)(cTop, cBot - 4); i < cBot; ++i) {
-			if (rowRatio[static_cast<size_t>(i)] >= 0.45f) { botDense = true; break; }
+			if (rowDenseRatio(y0 + i) >= 0.45f) { botDense = true; break; }
 		}
 
 		if ((topDense || botDense) && (cBot - cTop) >= 20

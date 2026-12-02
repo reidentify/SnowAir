@@ -499,6 +499,10 @@
 
     "captureFinishActionTip": "When \"Copy image only\" is selected, no file is saved and the capture goes to the clipboard only",
     "cancelConfirmDialog": "Cancel confirmation dialog",
+    "captureRoundCorner": "Rounded screenshot corners",
+    "captureRoundCornerRadius": "Corner radius",
+    "captureRoundCornerPreview": "Preview",
+    "captureRoundCornerTip": "Automatically clips copied, saved, pinned, and silent screenshots to anti-aliased rounded PNG corners (also toggleable in the capture info bar)",
     "dateVar": "Date variable",
     "focusAppVar": "Focused app name variable",
     "manualSaveFmt": "Manual save filename format",

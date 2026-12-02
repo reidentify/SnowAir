@@ -213,10 +213,17 @@ void WinSetting::onCreated()
 {
 	enableShadow();
 
-	// 深色主题：连系统标题栏一起切成深色（Win10 1809+，属性 20 = DWMWA_USE_IMMERSIVE_DARK_MODE）
-	if (SettingTheme::isDark() && hwnd) {
-		BOOL dark = TRUE;
-		DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
+	// 原生标题栏明暗与底色跟随主题：
+	// - 属性 20（Win10 2004+/Win11）与兼容属性 19（Win10 1809–1909）控制深浅标题栏图标/按钮配色；
+	// - 属性 35（DWMWA_CAPTION_COLOR，Win11 22000+）把标题栏底色与窗口画布对齐，消除顶部色差/黑边。
+	if (hwnd) {
+		BOOL dark = SettingTheme::isDark() ? TRUE : FALSE;
+		if (FAILED(DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark)))) {
+			DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark));
+		}
+		const uint32_t c = SettingTheme::canvas;
+		COLORREF captionColor = RGB((c >> 24) & 0xFF, (c >> 16) & 0xFF, (c >> 8) & 0xFF);
+		DwmSetWindowAttribute(hwnd, 35, &captionColor, sizeof(captionColor));
 	}
 
 	// 「?」说明气泡（工具栏停悬气泡那套外壳）：需要宿主 hwnd，只能在窗口创建后构造。

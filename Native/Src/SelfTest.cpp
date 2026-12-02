@@ -11,6 +11,7 @@
 #include "Win/CursorImage.h"
 #include "Win/LongMatch.h"
 #include "Win/HoverPickLogic.h"
+#include "Util.h"
 #include <cstdio>
 
 namespace
@@ -890,6 +891,65 @@ int RunSelfTest()
 			}
 		}
 		check(d2dRoundOk, L"D2D 圆角导出裁切：四角透明 alpha=0 且中心像素 alpha=255");
+	}
+
+	// —— 窄标题（"今天" 顶笔 4px/1021px）精确像素扫描回归 ——
+	{
+		using namespace HoverPick;
+		const int W = 1920, H = 240;
+		std::vector<uint8_t> buf((size_t)W * H * 4u, 255u);
+		auto fill = [&](int x0, int y0, int x1, int y1, uint8_t b, uint8_t g, uint8_t r) {
+			for (int y = y0; y < y1; ++y)
+				for (int x = x0; x < x1; ++x) {
+					size_t off = ((size_t)y * W + x) * 4u;
+					buf[off + 0] = b; buf[off + 1] = g; buf[off + 2] = r; buf[off + 3] = 255u;
+				}
+		};
+		fill(0, 0, W, H, 31, 31, 31);
+		fill(459, 20, 463, 24, 220, 220, 220);
+		fill(456, 24, 466, 28, 220, 220, 220);
+		fill(451, 28, 493, 38, 220, 220, 220);
+		fill(450, 67, 1471, 214, 45, 42, 41);
+		BgFrameView view{ buf.data(), W, H, W * 4, 0, 0 };
+		const auto cards = probeVisualCardBoxes(view, Box{ 0, 0, W, H }, Pt{ 900, 140 });
+		bool pureCard = false, intactHeading = false;
+		for (const Box& c : cards) {
+			if (c.left == 450 && c.right == 1471 && c.top == 67 && c.bottom == 214) pureCard = true;
+			if (c.left == 450 && c.right == 1471 && c.top == 20 && c.bottom == 214) intactHeading = true;
+		}
+		check(pureCard && intactHeading,
+			L"HoverPick::probeVisualCardBoxes 窄标题顶笔完整保留（不腰斩）且卡片独立分层");
+	}
+
+	// —— CPU 静默截图圆角裁切（Util::applyRoundedCornersBgra）验证 ——
+	{
+		const int w = 64, h = 64;
+		std::vector<BYTE> px((size_t)w * h * 4u, 0);
+		for (size_t i = 0; i < px.size(); i += 4) {
+			px[i + 0] = 180; px[i + 1] = 200; px[i + 2] = 220; px[i + 3] = 255;
+		}
+		Util::applyRoundedCornersBgra(px, w, h, 20.f);
+		auto alphaAt = [&](int x, int y) { return px[((size_t)y * w + x) * 4u + 3u]; };
+		const bool cornersClear = alphaAt(0, 0) == 0 && alphaAt(w - 1, 0) == 0
+			&& alphaAt(0, h - 1) == 0 && alphaAt(w - 1, h - 1) == 0;
+		const bool centerSolid = alphaAt(w / 2, h / 2) == 255;
+		bool hasAA = false, premulOk = true;
+		for (int y = 0; y < 22; ++y) {
+			for (int x = 0; x < 22; ++x) {
+				const size_t o = ((size_t)y * w + x) * 4u;
+				const BYTE a = px[o + 3];
+				if (a > 0 && a < 255) hasAA = true;
+				if (px[o + 0] > a || px[o + 1] > a || px[o + 2] > a) premulOk = false;
+			}
+		}
+		check(cornersClear && centerSolid && hasAA && premulOk,
+			L"Util::applyRoundedCornersBgra 四角透明+中心不透明+抗锯齿预乘正确");
+
+		// 半径 0 应完全不改动像素
+		std::vector<BYTE> px0((size_t)w * h * 4u, 255);
+		Util::applyRoundedCornersBgra(px0, w, h, 0.f);
+		check(px0[3] == 255 && px0[(w - 1) * 4 + 3] == 255,
+			L"Util::applyRoundedCornersBgra radius=0 原样直通");
 	}
 
 	if (g_log)

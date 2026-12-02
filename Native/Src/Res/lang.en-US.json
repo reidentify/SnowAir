@@ -499,6 +499,10 @@
     "finishCopyOnly": "Copy image only",
 
     "captureFinishActionTip": "When \"Copy image only\" is selected, no file is saved and the capture goes to the clipboard only",
+    "captureRoundCorner": "Rounded corners",
+    "captureRoundCornerRadius": "Corner radius",
+    "captureRoundCornerPreview": "Corner preview",
+    "captureRoundCornerTip": "Apply rounded corners to screenshots by default (synced with the capture info bar and silent captures). PNG/WebP keep transparent corners; JPEG/BMP fill with white",
     "cancelConfirmDialog": "Cancel confirmation dialog",
     "dateVar": "Date variable",
     "focusAppVar": "Focused app name variable",

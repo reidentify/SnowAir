@@ -499,6 +499,10 @@
 
     "captureFinishActionTip": "选择「仅复制图片」时，不保存文件、截图仅进剪贴板",
     "cancelConfirmDialog": "“取消”弹窗",
+    "captureRoundCorner": "截图圆角",
+    "captureRoundCornerRadius": "圆角半径",
+    "captureRoundCornerPreview": "效果预览",
+    "captureRoundCornerTip": "开启后，截图复制、保存、贴图及快捷静默截图都将自动裁切为圆角透明 PNG（截图信息栏内也可随时开关）",
     "dateVar": "日期变量",
     "focusAppVar": "焦点窗口应用名",
     "manualSaveFmt": "手动保存文件名格式",

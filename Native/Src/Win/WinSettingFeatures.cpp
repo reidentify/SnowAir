@@ -20,6 +20,7 @@
 #include "MagLens.h"
 #include <shobjidl.h>
 #include <commdlg.h>
+#include <algorithm>
 #include <cmath>
 
 namespace {
@@ -850,6 +851,13 @@ void WinSettingFeatures::rebuildTab(int index)
 	trailPreviewArea_ = nullptr;
 	clickPreviewArea_ = nullptr;
 	trailSwatch_ = clickSwatch_ = nullptr;
+	if (index == 0) {
+		capRadiusSw_ = nullptr;
+		capRadiusSlider_ = nullptr;
+		capRadiusInput_ = nullptr;
+		capRadiusPreview_ = nullptr;
+		capRadiusPreviewLab_ = nullptr;
+	}
 	stopPreviewTimerIfIdle();
 	paintPreview();
 	tabs[index]->removeAllChildren();
@@ -860,6 +868,32 @@ void WinSettingFeatures::rebuildTab(int index)
 	else buildOther(tabs[index]);
 	// 内容区只有外层 content 提供底部留白：清掉该 tab 末尾元素的 marginBottom。
 	SettingUi::trimTrailingGap(tabs[index]);
+}
+
+void WinSettingFeatures::refreshCaptureRadiusPreview()
+{
+	auto* s = Setting::get();
+	if (!s) return;
+	const int cur = s->getCaptureSelRadius();
+	const bool on = cur > 0;
+	const int shownR = on ? cur : s->getCaptureLastSelRadius();
+	if (capRadiusSw_) SettingUi::styleToggle(capRadiusSw_, on);
+	if (capRadiusSlider_) {
+		capRadiusSlider_->setFillColor(on ? SettingTheme::accentGreen : SettingTheme::textTertiary);
+	}
+	if (capRadiusPreview_) {
+		// 预览框尺寸 136×68：圆角半径视觉上夹到短边一半（34px），开关关闭时显示直角
+		const float effR = on ? (std::min)(static_cast<float>(shownR), 34.f) : 0.f;
+		capRadiusPreview_->setBorderRadius(effR);
+		capRadiusPreview_->setBg(SettingTheme::secondary);
+		capRadiusPreview_->setBorder(on ? 1.5f : 1.f, on ? SettingTheme::accentGreen : SettingTheme::border);
+	}
+	if (capRadiusPreviewLab_) {
+		capRadiusPreviewLab_->setText(on
+			? (Lang::get(L"setting.captureRoundCornerPreview") + L" " + std::to_wstring(shownR) + L"px")
+			: Lang::get(L"setting.captureRoundCornerPreview"));
+		capRadiusPreviewLab_->setColor(on ? SettingTheme::textPrimary : SettingTheme::textTertiary);
+	}
 }
 
 void WinSettingFeatures::deferRebuildTab(int index)
@@ -1011,6 +1045,148 @@ void WinSettingFeatures::buildBasic(Ling::Node* p)
 			[](int i, const std::wstring&) { Setting::get()->setCaptureFinishAction(i); }, true,
 			Lang::get(L"setting.captureFinishActionTip"));
 		SettingUi::grid2Cells(g);
+		g->setMarginBottom(SettingTheme::optionGap);
+
+		// —— 截图圆角独立卡片（类 PixPin：默认开关 + 弧度滑条 + 精确数值输入 + 实时圆角预览）——
+		auto* card = SettingUi::card(p);
+		card->setBorderRadius(SettingTheme::radiusRow);
+		card->setMarginBottom(0.f);
+
+		auto* head = card->makeChild<Ling::Node>();
+		head->setFlexDirection(Ling::FlexDirection::Row);
+		head->setAlignItems(Ling::Align::Center);
+		head->setWidthPercent(100.f);
+		head->setMarginBottom(SettingTheme::sp3);
+
+		auto* title = head->makeChild<Ling::Label>();
+		title->setText(Lang::get(L"setting.captureRoundCorner"));
+		title->setFontSize(SettingTheme::fontBase);
+		title->setColor(SettingTheme::textPrimary);
+		SettingUi::helpTipButton(head, Lang::get(L"setting.captureRoundCornerTip"));
+
+		auto* headGrow = head->makeChild<Ling::Node>();
+		headGrow->setFlexGrow(1.f);
+
+		const int initRadius = s->getCaptureSelRadius();
+		const int initShown = initRadius > 0 ? initRadius : s->getCaptureLastSelRadius();
+		auto* sw = head->makeChild<Ling::Button>();
+		capRadiusSw_ = sw;
+		SettingUi::styleToggle(sw, initRadius > 0);
+		sw->onClick.add([this](Ling::Button*) {
+			auto* st = Setting::get();
+			const bool nextOn = st->getCaptureSelRadius() == 0;
+			st->setCaptureSelRadius(nextOn ? st->getCaptureLastSelRadius() : 0);
+			this->refreshCaptureRadiusPreview();
+			this->syncRestoreState();
+		});
+
+		auto* bodyRow = card->makeChild<Ling::Node>();
+		bodyRow->setFlexDirection(Ling::FlexDirection::Row);
+		bodyRow->setAlignItems(Ling::Align::Center);
+		bodyRow->setWidthPercent(100.f);
+
+		auto* left = bodyRow->makeChild<Ling::Node>();
+		left->setFlexDirection(Ling::FlexDirection::Row);
+		left->setAlignItems(Ling::Align::Center);
+		left->setFlexGrow(1.f);
+		left->setFlexShrink(1.f);
+		left->setMarginRight(SettingTheme::blockGap);
+
+		auto* lab = left->makeChild<Ling::Label>();
+		lab->setText(Lang::get(L"setting.captureRoundCornerRadius"));
+		lab->setFontSize(SettingTheme::fontBase);
+		lab->setColor(SettingTheme::textPrimary);
+		lab->setWidth(64.f);
+		lab->setFlexShrink(0.f);
+
+		auto* sl = left->makeChild<Ling::Slider>();
+		capRadiusSlider_ = sl;
+		sl->setFlexGrow(1.f);
+		sl->setFlexShrink(1.f);
+		sl->setHeight(20.f);
+		sl->setRange(1.f, 256.f);
+		sl->setStep(1.f);
+		sl->setValue(static_cast<float>(initShown));
+		sl->setTrackColor(SettingTheme::isDark() ? SettingTheme::sidebarBorder : SettingTheme::input);
+		sl->setFillColor(initRadius > 0 ? SettingTheme::accentGreen : SettingTheme::textTertiary);
+		sl->setThumbColor(SettingTheme::primary);
+		sl->setHoverThumbColor(SettingTheme::primary);
+
+		auto* valBox = left->makeChild<Ling::TextBox>();
+		capRadiusInput_ = valBox;
+		valBox->setSize(48.f, 30.f);
+		valBox->setFlexShrink(0.f);
+		valBox->setMarginLeft(SettingTheme::sp2);
+		valBox->setBorderRadius(SettingTheme::radiusCtl);
+		valBox->setBorder(1.f, SettingTheme::input);
+		valBox->setBg(SettingTheme::inputBg);
+		valBox->setColor(SettingTheme::textPrimary);
+		valBox->setFontSize(SettingTheme::fontSm);
+		valBox->setVerticalCenter(true);
+		valBox->setTextAlignCenter(true);
+		valBox->setSelectionBgColor(0x34C75966u);
+		valBox->setScrollBarVisible(false);
+		valBox->setText(std::to_wstring(initShown));
+
+		auto* unit = left->makeChild<Ling::Label>();
+		unit->setText(L"px");
+		unit->setFontSize(SettingTheme::fontSm);
+		unit->setColor(SettingTheme::textTertiary);
+		unit->setMarginLeft(4.f);
+		unit->setFlexShrink(0.f);
+
+		// 滑条与输入框双向同步：拖动滑条或修改数值时自动启用圆角，贴近 PixPin 手感
+		auto syncing = std::make_shared<bool>(false);
+		sl->onValueChanged.add([this, valBox, syncing](Ling::Slider*, float v) {
+			if (*syncing) return;
+			*syncing = true;
+			const int iv = std::clamp(static_cast<int>(v + 0.5f), 1, 256);
+			auto* st = Setting::get();
+			st->setCaptureLastSelRadius(iv);
+			st->setCaptureSelRadius(iv);
+			if (valBox) valBox->setText(std::to_wstring(iv));
+			this->refreshCaptureRadiusPreview();
+			this->syncRestoreState();
+			*syncing = false;
+		});
+		valBox->onTextChanged.add([this, sl, syncing](Ling::TextBox*, const std::wstring& txt) {
+			if (*syncing || txt.empty()) return;
+			try {
+				const int parsed = std::stoi(txt);
+				const int iv = std::clamp(parsed, 1, 256);
+				*syncing = true;
+				auto* st = Setting::get();
+				st->setCaptureLastSelRadius(iv);
+				st->setCaptureSelRadius(iv);
+				if (sl) sl->setValue(static_cast<float>(iv));
+				this->refreshCaptureRadiusPreview();
+				this->syncRestoreState();
+				*syncing = false;
+			}
+			catch (...) {}
+		});
+		valBox->onFocusChanged.add([valBox, syncing](Ling::TextBox*, bool focused) {
+			if (focused || *syncing) return;
+			*syncing = true;
+			auto* st = Setting::get();
+			const int cur = st->getCaptureSelRadius();
+			valBox->setText(std::to_wstring(cur > 0 ? cur : st->getCaptureLastSelRadius()));
+			*syncing = false;
+		});
+
+		auto* preview = bodyRow->makeChild<Ling::Node>();
+		capRadiusPreview_ = preview;
+		preview->setSize(136.f, 68.f);
+		preview->setFlexShrink(0.f);
+		preview->setAlignItems(Ling::Align::Center);
+		preview->setJustifyContent(Ling::Justify::Center);
+
+		auto* plab = preview->makeChild<Ling::Label>();
+		capRadiusPreviewLab_ = plab;
+		plab->setFontSize(SettingTheme::fontXs);
+		plab->setFlexShrink(1.f);
+
+		refreshCaptureRadiusPreview();
 	}
 
 	SettingUi::groupLabel(p, Lang::get(L"setting.fnGrpPin"));

@@ -2001,4 +2001,69 @@ std::wstring Util::quietSaveCapture(const std::vector<BYTE>& bgra, const int w, 
 	return saveAutoCapture(bgra, w, h, focusAppName);
 }
 
+void Util::applyRoundedCornersBgra(std::vector<BYTE>& pixels, int w, int h, float radiusPx)
+{
+	if (w <= 0 || h <= 0 || radiusPx <= 0.5f) return;
+	if (pixels.size() < static_cast<size_t>(w) * static_cast<size_t>(h) * 4u) return;
+
+	const float r = (std::min)(radiusPx, (std::min)(static_cast<float>(w), static_cast<float>(h)) * 0.5f);
+	if (r <= 0.5f) return;
+	const float r2 = r * r;
+	const int spanX = (std::min)((w + 1) / 2, static_cast<int>(std::ceil(r)) + 1);
+	const int spanY = (std::min)((h + 1) / 2, static_cast<int>(std::ceil(r)) + 1);
+
+	auto applyPixel = [&](int px, int py, float cx, float cy) {
+		// 4×4 超采样求覆盖率：仅扫四个 R×R 角区，极快且弧线柔滑无锯齿
+		const float dxCenter = (static_cast<float>(px) + 0.5f) - cx;
+		const float dyCenter = (static_cast<float>(py) + 0.5f) - cy;
+		const float dCenter2 = dxCenter * dxCenter + dyCenter * dyCenter;
+		const float innerBound = r - 0.8f;
+		if (innerBound > 0.f && dCenter2 <= innerBound * innerBound) return;
+
+		BYTE* p = pixels.data() + (static_cast<size_t>(py) * static_cast<size_t>(w) + static_cast<size_t>(px)) * 4u;
+		const float outerBound = r + 0.8f;
+		if (dCenter2 >= outerBound * outerBound) {
+			p[0] = p[1] = p[2] = p[3] = 0;
+			return;
+		}
+		int inside = 0;
+		for (int sy = 0; sy < 4; ++sy) {
+			const float fy = static_cast<float>(py) + (static_cast<float>(sy) + 0.5f) * 0.25f - cy;
+			for (int sx = 0; sx < 4; ++sx) {
+				const float fx = static_cast<float>(px) + (static_cast<float>(sx) + 0.5f) * 0.25f - cx;
+				if (fx * fx + fy * fy <= r2) ++inside;
+			}
+		}
+		if (inside == 16) return;
+		if (inside == 0) {
+			p[0] = p[1] = p[2] = p[3] = 0;
+			return;
+		}
+		// 预乘 BGRA：通道与 alpha 同乘覆盖率，后续 PNG 反预乘 / 24 位白底合成自动无缝衔接
+		p[0] = static_cast<BYTE>((static_cast<int>(p[0]) * inside + 8) / 16);
+		p[1] = static_cast<BYTE>((static_cast<int>(p[1]) * inside + 8) / 16);
+		p[2] = static_cast<BYTE>((static_cast<int>(p[2]) * inside + 8) / 16);
+		p[3] = static_cast<BYTE>((static_cast<int>(p[3]) * inside + 8) / 16);
+	};
+
+	const float cxL = r;
+	const float cxR = static_cast<float>(w) - r;
+	const float cyT = r;
+	const float cyB = static_cast<float>(h) - r;
+
+	for (int y = 0; y < spanY; ++y) {
+		const int yBot = h - 1 - y;
+		for (int x = 0; x < spanX; ++x) {
+			const int xRight = w - 1 - x;
+			applyPixel(x, y, cxL, cyT);
+			if (xRight > x) applyPixel(xRight, y, cxR, cyT);
+			if (yBot > y) {
+				applyPixel(x, yBot, cxL, cyB);
+				if (xRight > x) applyPixel(xRight, yBot, cxR, cyB);
+			}
+		}
+	}
+}
+
+
 
