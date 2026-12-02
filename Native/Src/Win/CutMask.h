@@ -2,6 +2,7 @@
 #include <include/Ling.h>
 #include <vector>
 #include <functional>
+#include <memory>
 #include "../Tool/ToolbarTheme.h"
 
 // 光标落在哪一块。边/角用环带命中，远离选区为 None
@@ -30,6 +31,8 @@ public:
 	// 选区被挪动（拖拽 / 鼠标跟随 / 方向键 / 滚轮）之后的回调，由宿主在创建后设置。
 	// 未设置时什么都不做 —— 录制侧靠它把采集裁剪框跟着平移。
 	std::function<void()> onRectMoved;
+	// 注入冻结桌面的 BGRA 像素快照（供悬停查询在宽 UIA 容器内反推居中卡片层级）
+	void setHoverSnapshot(std::shared_ptr<const std::vector<BYTE>> bgra, int w, int h, long originX, long originY);
 	// 鼠标悬停时吸附到光标下的窗口矩形，选区真的变了才返回 true。
 	// force=true 跳过投递节流（确认点击落空后按当前位置立即重查一次用）
 	bool highlight(POINT pos, bool force = false);

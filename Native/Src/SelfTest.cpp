@@ -807,6 +807,89 @@ int RunSelfTest()
 			[](int) {});
 		check(walkRes.bestNode == 4 && walkRes.backtracksUsed == 1,
 			L"HoverPick::walkTreeMultiBranch 穿透非等框大包裹兄弟找到深层文字节点");
+
+		// 8) 视觉居中卡片反推：补全 Chromium AXTree 剪枝掉的居中卡片层级（Chrome 下载 / GitHub Releases）
+		{
+			const int W = 1024, H = 65;
+			std::vector<uint8_t> buf((size_t)W * H * 4u, 255u);
+			auto fill = [&](int x0, int y0, int x1, int y1, uint8_t b, uint8_t g, uint8_t r) {
+				for (int y = y0; y < y1; ++y)
+					for (int x = x0; x < x1; ++x) {
+						size_t off = ((size_t)y * W + x) * 4u;
+						buf[off + 0] = b; buf[off + 1] = g; buf[off + 2] = r; buf[off + 3] = 255u;
+					}
+			};
+			fill(0, 0, W, H, 36, 33, 32);         // #202124 外背景
+			fill(0, 0, 1, H, 53, 51, 50);         // 1px 浏览器边线
+			fill(361, 15, 390, 23, 210, 210, 210);// 标题行
+			fill(361, 30, 663, 64, 45, 42, 41);   // #292a2d 居中卡片
+			BgFrameView view{ buf.data(), W, H, W * 4, 0, 0 };
+			const auto enriched = enrichPathWithVisualCards(
+				{ Box{ 0, 0, W, H } }, view, Pt{ 512, 45 });
+			const auto visPath = clipAndNormalizePath(enriched, Box{ 0, 0, W, H }, Pt{ 512, 45 });
+			check(visPath.size() == 3 && width(visPath[0]) == 302 && height(visPath[0]) == 34
+				&& width(visPath[1]) == 302 && height(visPath[1]) == 49,
+				L"HoverPick::enrichPathWithVisualCards 视觉补全居中卡片与标题+卡片两级容器");
+		}
+	}
+
+	// —— D2D 圆角裁切导出验证（验证圆角外四角 alpha==0 且中心不透明 alpha==255）——
+	{
+		auto* d2d = Ling::D2D::get();
+		bool d2dRoundOk = false;
+		if (d2d && d2d->deviceContext && d2d->d2dFactory) {
+			auto* ctx = d2d->deviceContext.Get();
+			const UINT32 cw = 64, ch = 64;
+			std::vector<BYTE> srcPx((size_t)cw * ch * 4u, 200);
+			for (size_t i = 3; i < srcPx.size(); i += 4) srcPx[i] = 255;
+
+			D2D1_BITMAP_PROPERTIES1 srcProp{
+				.pixelFormat{ DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED },
+				.dpiX{ 96.f }, .dpiY{ 96.f },
+				.bitmapOptions{ D2D1_BITMAP_OPTIONS_NONE }
+			};
+			D2D1_BITMAP_PROPERTIES1 tgtProp{
+				.pixelFormat{ DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED },
+				.dpiX{ 96.f }, .dpiY{ 96.f },
+				.bitmapOptions{ D2D1_BITMAP_OPTIONS_TARGET }
+			};
+			D2D1_BITMAP_PROPERTIES1 cpuProp{
+				.pixelFormat{ DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED },
+				.dpiX{ 96.f }, .dpiY{ 96.f },
+				.bitmapOptions{ D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW }
+			};
+			Microsoft::WRL::ComPtr<ID2D1Bitmap1> srcBmp, tgtBmp, cpuBmp;
+			Microsoft::WRL::ComPtr<ID2D1RoundedRectangleGeometry> clipR;
+			if (SUCCEEDED(ctx->CreateBitmap(D2D1::SizeU(cw, ch), srcPx.data(), cw * 4, &srcProp, srcBmp.GetAddressOf()))
+				&& SUCCEEDED(ctx->CreateBitmap(D2D1::SizeU(cw, ch), nullptr, 0, &tgtProp, tgtBmp.GetAddressOf()))
+				&& SUCCEEDED(ctx->CreateBitmap(D2D1::SizeU(cw, ch), nullptr, 0, &cpuProp, cpuBmp.GetAddressOf()))
+				&& SUCCEEDED(d2d->d2dFactory->CreateRoundedRectangleGeometry(
+					D2D1::RoundedRect(D2D1::RectF(0.f, 0.f, (float)cw, (float)ch), 20.f, 20.f), clipR.GetAddressOf()))) {
+				Microsoft::WRL::ComPtr<ID2D1Image> oldTarget;
+				ctx->GetTarget(oldTarget.GetAddressOf());
+				ctx->SetTarget(tgtBmp.Get());
+				ctx->BeginDraw();
+				ctx->SetTransform(D2D1::Matrix3x2F::Identity());
+				ctx->Clear(D2D1::ColorF(0.f, 0.f, 0.f, 0.f));
+				ctx->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), clipR.Get()), nullptr);
+				ctx->DrawBitmap(srcBmp.Get(), D2D1::RectF(0.f, 0.f, (float)cw, (float)ch));
+				ctx->PopLayer();
+				if (SUCCEEDED(ctx->EndDraw()) && SUCCEEDED(cpuBmp->CopyFromBitmap(nullptr, tgtBmp.Get(), nullptr))) {
+					D2D1_MAPPED_RECT mapped{};
+					if (SUCCEEDED(cpuBmp->Map(D2D1_MAP_OPTIONS_READ, &mapped))) {
+						const BYTE cornerTL = mapped.bits[3];
+						const BYTE cornerTR = mapped.bits[(cw - 1) * 4 + 3];
+						const BYTE cornerBL = mapped.bits[(ch - 1) * mapped.pitch + 3];
+						const BYTE cornerBR = mapped.bits[(ch - 1) * mapped.pitch + (cw - 1) * 4 + 3];
+						const BYTE centerA = mapped.bits[(ch / 2) * mapped.pitch + (cw / 2) * 4 + 3];
+						d2dRoundOk = (cornerTL == 0 && cornerTR == 0 && cornerBL == 0 && cornerBR == 0 && centerA == 255);
+						cpuBmp->Unmap();
+					}
+				}
+				ctx->SetTarget(oldTarget.Get());
+			}
+		}
+		check(d2dRoundOk, L"D2D 圆角导出裁切：四角透明 alpha=0 且中心像素 alpha=255");
 	}
 
 	if (g_log)
@@ -816,3 +899,4 @@ int RunSelfTest()
 	}
 	return g_fail;
 }
+

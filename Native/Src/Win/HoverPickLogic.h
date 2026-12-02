@@ -461,4 +461,278 @@ WalkOutcome walkTreeMultiBranch(
 	return out;
 }
 
+// 冻结桌面的 BGRA 像素视图（屏幕坐标系，只读），用于补全 Chromium/Shadow DOM 中
+// 被 AXTree 剪枝掉的无语义居中卡片容器（如 chrome://downloads、GitHub Releases 卡片）。
+struct BgFrameView {
+	const uint8_t* bgra{ nullptr }; // top-down 32bpp BGRA
+	int width{ 0 };
+	int height{ 0 };
+	int stride{ 0 };                // bytes per row (>= width * 4)
+	long originX{ 0 };              // 像素 (0,0) 对应的屏幕坐标 X
+	long originY{ 0 };              // 像素 (0,0) 对应的屏幕坐标 Y
+
+	bool valid() const
+	{
+		return bgra != nullptr && width > 0 && height > 0 && stride >= width * 4;
+	}
+};
+
+// 从单个宽容器内基于"左右一致留白 + 空白隔离带/卡片边缘特征"反推居中卡片盒：
+//   - 采样左右各内缩 1~4px 的列，避开 1px 浏览器窗口外框；
+//   - 仅当左右留白均高度纯色（>=90%）且两色一致（<=6），且左右各裁出 >=20px、
+//     内容宽落在 [60px, 90%容器宽] 时才触发，绝不误裁左对齐侧栏或普通异色布局；
+//   - 同时检查内容左右 3px 边带（捕获 1px 卡片边框，避免把带边框的 GitHub 卡片在文字空行处切碎）；
+//   - 若光标所在块与上方标题/面包屑之间有 >=4px 纯底色空白带，且该块顶/底边缘有 >=45% 非底色像素
+//     （实心卡片底色或横向 1px 卡片边框），额外注入更精确的纯卡片层级。
+inline std::vector<Box> probeVisualCardBoxes(
+	const BgFrameView& frame,
+	const Box& container,
+	Pt cursorPt)
+{
+	std::vector<Box> out;
+	if (!frame.valid() || !valid(container) || !containsPt(container, cursorPt)) return out;
+
+	const long x0 = (std::max)(0L, container.left - frame.originX);
+	const long y0 = (std::max)(0L, container.top - frame.originY);
+	const long x1 = (std::min)(static_cast<long>(frame.width), container.right - frame.originX);
+	const long y1 = (std::min)(static_cast<long>(frame.height), container.bottom - frame.originY);
+	const long w = x1 - x0;
+	const long h = y1 - y0;
+	const long cx = cursorPt.x - frame.originX;
+	const long cy = cursorPt.y - frame.originY;
+	if (w < 180 || h < 24 || cx < x0 || cx >= x1 || cy < y0 || cy >= y1) return out;
+
+	struct Rgb { uint8_t b{ 0 }, g{ 0 }, r{ 0 }; };
+	auto pixelAt = [&](long px, long py) -> Rgb {
+		const uint8_t* p = frame.bgra + static_cast<size_t>(py) * static_cast<size_t>(frame.stride)
+			+ static_cast<size_t>(px) * 4u;
+		return Rgb{ p[0], p[1], p[2] };
+	};
+	auto colorDiff = [](Rgb a, Rgb b) -> int {
+		const int db = a.b > b.b ? (a.b - b.b) : (b.b - a.b);
+		const int dg = a.g > b.g ? (a.g - b.g) : (b.g - a.g);
+		const int dr = a.r > b.r ? (a.r - b.r) : (b.r - a.r);
+		return (std::max)(db, (std::max)(dg, dr));
+	};
+
+	constexpr int kTol = 6;
+	const long inset = (std::max)(1L, (std::min)(4L, w / 16));
+	const long lxSamp = x0 + inset;
+	const long rxSamp = x1 - 1 - inset;
+	const long stepY = (std::max)(1L, h / 64);
+
+	std::vector<long> ys;
+	ys.reserve(68);
+	for (long y = y0; y < y1; y += stepY) ys.push_back(y);
+	if (ys.empty()) return out;
+
+	auto colMedian = [&](long x) -> Rgb {
+		std::vector<uint8_t> bs, gs, rs;
+		bs.reserve(ys.size());
+		gs.reserve(ys.size());
+		rs.reserve(ys.size());
+		for (long y : ys) {
+			const Rgb c = pixelAt(x, y);
+			bs.push_back(c.b);
+			gs.push_back(c.g);
+			rs.push_back(c.r);
+		}
+		const size_t mid = ys.size() / 2;
+		std::nth_element(bs.begin(), bs.begin() + static_cast<std::ptrdiff_t>(mid), bs.end());
+		std::nth_element(gs.begin(), gs.begin() + static_cast<std::ptrdiff_t>(mid), gs.end());
+		std::nth_element(rs.begin(), rs.begin() + static_cast<std::ptrdiff_t>(mid), rs.end());
+		return Rgb{ bs[mid], gs[mid], rs[mid] };
+	};
+
+	const Rgb bgL = colMedian(lxSamp);
+	const Rgb bgR = colMedian(rxSamp);
+	if (colorDiff(bgL, bgR) > kTol) return out;
+
+	auto colUniformCount = [&](long x, Rgb bg) -> size_t {
+		size_t ok = 0;
+		for (long y : ys) {
+			if (colorDiff(pixelAt(x, y), bg) <= kTol) ++ok;
+		}
+		return ok;
+	};
+	if (colUniformCount(lxSamp, bgL) * 10 < ys.size() * 9) return out;
+	if (colUniformCount(rxSamp, bgR) * 10 < ys.size() * 9) return out;
+
+	long trimL = lxSamp;
+	for (long x = lxSamp; x < x1; ++x) {
+		size_t diff = 0;
+		for (long y : ys) {
+			if (colorDiff(pixelAt(x, y), bgL) > kTol) ++diff;
+		}
+		if (diff * 100 > ys.size() * 3) {
+			trimL = x;
+			break;
+		}
+	}
+	long trimRInc = rxSamp;
+	for (long x = rxSamp; x >= x0; --x) {
+		size_t diff = 0;
+		for (long y : ys) {
+			if (colorDiff(pixelAt(x, y), bgR) > kTol) ++diff;
+		}
+		if (diff * 100 > ys.size() * 3) {
+			trimRInc = x;
+			break;
+		}
+	}
+	const long trimR = trimRInc + 1;
+	const long leftMargin = trimL - x0;
+	const long rightMargin = x1 - trimR;
+	const long innerW = trimR - trimL;
+	if (leftMargin < 20 || rightMargin < 20 || innerW < 60 || innerW * 10 > w * 9) return out;
+	if (cx < trimL || cx >= trimR) return out;
+
+	const long stepX = (std::max)(1L, innerW / 64);
+	std::vector<long> xs;
+	xs.reserve(68);
+	for (long x = trimL; x < trimR; x += stepX) xs.push_back(x);
+	if (xs.empty()) return out;
+
+	std::vector<float> rowRatio(static_cast<size_t>(h), 0.f);
+	std::vector<uint8_t> rowEdge(static_cast<size_t>(h), 0);
+	const long leftEdgeEnd = (std::min)(trimR, trimL + 3);
+	const long rightEdgeStart = (std::max)(trimL, trimR - 3);
+
+	for (long i = 0; i < h; ++i) {
+		const long y = y0 + i;
+		size_t diff = 0;
+		for (long x : xs) {
+			if (colorDiff(pixelAt(x, y), bgL) > kTol) ++diff;
+		}
+		rowRatio[static_cast<size_t>(i)] = static_cast<float>(diff) / static_cast<float>(xs.size());
+		bool hasEdge = false;
+		for (long x = trimL; x < leftEdgeEnd && !hasEdge; ++x) {
+			if (colorDiff(pixelAt(x, y), bgL) > kTol) hasEdge = true;
+		}
+		for (long x = rightEdgeStart; x < trimR && !hasEdge; ++x) {
+			if (colorDiff(pixelAt(x, y), bgR) > kTol) hasEdge = true;
+		}
+		rowEdge[static_cast<size_t>(i)] = hasEdge ? 1u : 0u;
+	}
+
+	auto isBlankRow = [&](long i) -> bool {
+		return rowRatio[static_cast<size_t>(i)] <= 0.015f && rowEdge[static_cast<size_t>(i)] == 0;
+	};
+
+	// Pass 1：裁剪上下纯底色留白，保留居中内容区（含标题/面包屑 + 卡片）
+	long top1 = 0;
+	while (top1 < h && isBlankRow(top1)) ++top1;
+	long bot1 = h;
+	while (bot1 > top1 && isBlankRow(bot1 - 1)) --bot1;
+	const long cyOff = cy - y0;
+	if (bot1 - top1 >= 20 && cyOff >= top1 && cyOff < bot1) {
+		out.push_back(Box{
+			trimL + frame.originX,
+			y0 + top1 + frame.originY,
+			trimR + frame.originX,
+			y0 + bot1 + frame.originY
+		});
+	}
+
+	// Pass 2：沿 >=4px 纯底色空白带切出纯卡片本体（需有实心面或横向边框特征 >=45%）
+	if (cyOff >= top1 && cyOff < bot1) {
+		long cTop = top1;
+		long blank = 0;
+		for (long i = cyOff; i >= top1; --i) {
+			if (isBlankRow(i)) {
+				++blank;
+				if (blank >= 4) {
+					cTop = i + blank;
+					break;
+				}
+			}
+			else {
+				blank = 0;
+			}
+		}
+
+		long cBot = bot1;
+		blank = 0;
+		for (long i = cyOff; i < bot1; ++i) {
+			if (isBlankRow(i)) {
+				++blank;
+				if (blank >= 4) {
+					cBot = i - blank + 1;
+					break;
+				}
+			}
+			else {
+				blank = 0;
+			}
+		}
+
+		while (cTop < cBot && isBlankRow(cTop)) ++cTop;
+		while (cBot > cTop && isBlankRow(cBot - 1)) --cBot;
+
+		bool topDense = false;
+		for (long i = cTop; i < (std::min)(cBot, cTop + 4); ++i) {
+			if (rowRatio[static_cast<size_t>(i)] >= 0.45f) { topDense = true; break; }
+		}
+		bool botDense = false;
+		for (long i = (std::max)(cTop, cBot - 4); i < cBot; ++i) {
+			if (rowRatio[static_cast<size_t>(i)] >= 0.45f) { botDense = true; break; }
+		}
+
+		if ((topDense || botDense) && (cBot - cTop) >= 20
+			&& (cTop > top1 + 4 || cBot < bot1 - 4)
+			&& cyOff >= cTop && cyOff < cBot) {
+			out.push_back(Box{
+				trimL + frame.originX,
+				y0 + cTop + frame.originY,
+				trimR + frame.originX,
+				y0 + cBot + frame.originY
+			});
+		}
+	}
+
+	return out;
+}
+
+// 将视觉反推的居中卡片层级注入原始命中链（调用方随后走 clipAndNormalizePath 排序与去重）。
+// 按面积从小到大探测至多 2 个互不近似的宽容器，一旦成功补出居中卡片即停，兼顾精度与零开销。
+inline std::vector<Box> enrichPathWithVisualCards(
+	const std::vector<Box>& rawPath,
+	const BgFrameView& frame,
+	Pt cursorPt)
+{
+	std::vector<Box> out = rawPath;
+	if (!frame.valid() || rawPath.empty()) return out;
+
+	std::vector<Box> wideCands;
+	wideCands.reserve(rawPath.size());
+	for (const Box& b : rawPath) {
+		if (!valid(b) || width(b) < 180 || height(b) < 24 || !containsPt(b, cursorPt)) continue;
+		wideCands.push_back(b);
+	}
+	if (wideCands.empty()) return out;
+
+	std::stable_sort(wideCands.begin(), wideCands.end(), [](const Box& a, const Box& b) {
+		return area(a) < area(b);
+	});
+
+	std::vector<Box> probed;
+	for (const Box& cand : wideCands) {
+		bool dup = false;
+		for (const Box& prev : probed) {
+			if (nearlyEqual(prev, cand, 4)) { dup = true; break; }
+		}
+		if (dup) continue;
+		probed.push_back(cand);
+		const std::vector<Box> cards = probeVisualCardBoxes(frame, cand, cursorPt);
+		if (!cards.empty()) {
+			out.insert(out.end(), cards.begin(), cards.end());
+			break;
+		}
+		if (probed.size() >= 2) break;
+	}
+
+	return out;
+}
+
 } // namespace HoverPick
+

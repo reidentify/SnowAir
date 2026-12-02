@@ -2125,6 +2125,8 @@ void WinCap::onCreated()
     // 失败/未就绪则兜底同步抓一次。演示画布不画静帧，直接跳过。
     if (pendingGrab_ && !pendingGrab_->empty()) {
         App::createBitmapFromBGRA((int)w, (int)h, *pendingGrab_, &screenImg);
+        if (cutMask && !demoMode)
+            cutMask->setHoverSnapshot(pendingGrab_, (int)w, (int)h, x, y);
     }
     else if (!hideScreenImg) {
         App::get()->takeScreenShot((int)x, (int)y, (int)w, (int)h, &screenImg);

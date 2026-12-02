@@ -13,6 +13,7 @@
 #include <include/Ling.h>
 #include "CutMask.h"
 #include "HoverPickLogic.h"
+#include "../Setting.h"
 #include "../Tool/DpiUtil.h"
 #include "../Tool/ToolbarTheme.h"
 #include "../Tool/ToolbarChrome.h"
@@ -1165,17 +1166,21 @@ namespace {
 	}
 
 	bool elementAt(POINT screen, HWND exclude, bool refine, uint64_t seq,
-		const std::function<void(const PickPath&)>& progress, PickPath& out, bool& coarse)
+		const std::function<void(const PickPath&)>& progress,
+		const HoverPick::BgFrameView& snapView,
+		PickPath& out, bool& coarse)
 	{
 		const bool ok = elementAtRaw(screen, exclude, refine, seq, progress, out, coarse);
-		// 先按"光标所在屏幕"裁剪，再按面积严格升序 + 容差近重复去重，
-		// 彻底消除高出屏幕的长容器裁屏后在滚轮中残留的多个重叠死刻度。
+		// 先在宽 UIA 容器内反推被 Chromium AXTree 剪枝掉的居中卡片层级，
+		// 再按"光标所在屏幕"裁剪并按面积严格升序 + 容差近重复去重。
 		const RECT mon = monitorRectAt(screen);
 		std::vector<HoverPick::Box> rawBoxes;
 		rawBoxes.reserve(out.size());
 		for (const RECT& r : out) rawBoxes.push_back(toBox(r));
+		const std::vector<HoverPick::Box> enriched = HoverPick::enrichPathWithVisualCards(
+			rawBoxes, snapView, toPt(screen));
 		const std::vector<HoverPick::Box> normalized = HoverPick::clipAndNormalizePath(
-			rawBoxes, toBox(mon), toPt(screen));
+			enriched, toBox(mon), toPt(screen));
 		out.clear();
 		out.reserve(normalized.size());
 		for (const auto& b : normalized) out.push_back(fromBox(b));
@@ -1197,6 +1202,14 @@ namespace {
 		using Sink = std::function<void(const PickPath& path, bool ok, uint64_t seq,
 			bool coarse, bool progress, bool refined)>;
 
+		struct ScreenSnap {
+			std::shared_ptr<const std::vector<BYTE>> bgra;
+			int width{ 0 };
+			int height{ 0 };
+			long originX{ 0 };
+			long originY{ 0 };
+		};
+
 		std::mutex g_mtx;
 		std::condition_variable g_cv;
 		bool g_pending{ false };
@@ -1210,6 +1223,7 @@ namespace {
 		uint64_t g_seqSource{ 0 };
 		HWND g_ui{ nullptr };
 		HANDLE g_thread{ nullptr };
+		ScreenSnap g_screenSnap;
 		// 只在 UI 线程读写（投递方与结果回调都是 UI 线程）
 		Sink g_sink;
 
@@ -1263,22 +1277,44 @@ namespace {
 				const HWND exclude = g_reqExclude;
 				const bool refine = g_reqRefine;
 				const uint64_t seq = g_reqSeq;
+				const ScreenSnap snap = g_screenSnap;
 				g_pending = false;   // 只做"最新那一次"：中途来的新请求直接覆盖，不排队
 				HWND ui = g_ui;
 				lk.unlock();
 
 				dropCachesIfStale();
 
+				HoverPick::BgFrameView snapView{};
+				if (snap.bgra && snap.width > 0 && snap.height > 0
+					&& snap.bgra->size() >= static_cast<size_t>(snap.width) * static_cast<size_t>(snap.height) * 4u) {
+					snapView.bgra = snap.bgra->data();
+					snapView.width = snap.width;
+					snapView.height = snap.height;
+					snapView.stride = snap.width * 4;
+					snapView.originX = snap.originX;
+					snapView.originY = snap.originY;
+				}
+
 				PickPath path;
 				bool coarse = false;
 				// 细化阶段把中间链直接回传：大框先出现，再逐级收到最细节点
-				auto publish = [ui, seq, refine](const PickPath& p) {
+				auto publish = [ui, seq, refine, pt, snapView](const PickPath& p) {
 					if (!ui || p.empty()) return;
-					auto* payload = new Payload{ p, true, false, true, refine, seq };
+					const RECT mon = monitorRectAt(pt);
+					std::vector<HoverPick::Box> rawBoxes;
+					rawBoxes.reserve(p.size());
+					for (const RECT& r : p) rawBoxes.push_back(toBox(r));
+					const auto enriched = HoverPick::enrichPathWithVisualCards(rawBoxes, snapView, toPt(pt));
+					const auto normalized = HoverPick::clipAndNormalizePath(enriched, toBox(mon), toPt(pt));
+					if (normalized.empty()) return;
+					PickPath normPath;
+					normPath.reserve(normalized.size());
+					for (const auto& b : normalized) normPath.push_back(fromBox(b));
+					auto* payload = new Payload{ std::move(normPath), true, false, true, refine, seq };
 					if (!PostMessageW(ui, kMsgResult, 0, reinterpret_cast<LPARAM>(payload)))
 						delete payload;
 				};
-				const bool ok = elementAt(pt, exclude, refine, seq, publish, path, coarse);
+				const bool ok = elementAt(pt, exclude, refine, seq, publish, snapView, path, coarse);
 
 				lk.lock();
 				if (g_stop || !ui) continue;
@@ -1313,6 +1349,12 @@ namespace {
 
 		void setSink(Sink sink) { g_sink = std::move(sink); }
 
+		void setScreenSnapshot(std::shared_ptr<const std::vector<BYTE>> bgra, int w, int h, long originX, long originY)
+		{
+			std::lock_guard lk(g_mtx);
+			g_screenSnap = ScreenSnap{ std::move(bgra), w, h, originX, originY };
+		}
+
 		uint64_t request(POINT screen, HWND exclude, bool refine)
 		{
 			ensureStarted();
@@ -1346,9 +1388,10 @@ namespace {
 		void invalidateCache()
 		{
 			g_cacheGeneration.fetch_add(1, std::memory_order_relaxed);
-			if (!g_started) return;
 			{
 				std::lock_guard lk(g_mtx);
+				g_screenSnap = {};
+				if (!g_started) return;
 				g_pending = false;
 				g_clearRequested = true;
 				g_latestQuerySeq.store(++g_seqSource, std::memory_order_relaxed);
@@ -1450,6 +1493,10 @@ CutMask::CutMask(Ling::WinBase* win) :win{ win }
 	d2d->deviceContext->CreateSolidColorBrush(Ling::Color(ToolbarTheme::sliderFill).getD2DColor(), brushSliderFill.GetAddressOf());
 	d2d->deviceContext->CreateSolidColorBrush(Ling::Color(ToolbarTheme::sliderThumb).getD2DColor(), brushSliderThumb.GetAddressOf());
 	d2d->deviceContext->CreateSolidColorBrush(Ling::Color(selShadowColor_).getD2DColor(), brushSelShadow.GetAddressOf());
+	if (auto* s = Setting::get()) {
+		selRadius_ = static_cast<float>(s->getCaptureSelRadius());
+		lastSelRadius_ = static_cast<float>(s->getCaptureLastSelRadius());
+	}
 }
 
 CutMask::~CutMask()
@@ -1458,6 +1505,11 @@ CutMask::~CutMask()
 	// 工作线程可能还有一趟结果在路上（那个回调捕获了 this）
 	cancelHoverQuery();
 	HoverQuery::setSink(nullptr);
+}
+
+void CutMask::setHoverSnapshot(std::shared_ptr<const std::vector<BYTE>> bgra, int w, int h, long originX, long originY)
+{
+	HoverQuery::setScreenSnapshot(std::move(bgra), w, h, originX, originY);
 }
 
 bool CutMask::rectEq(const D2D1_RECT_F& a, const D2D1_RECT_F& b, float eps)
@@ -1872,6 +1924,11 @@ void CutMask::toggleSelRadius()
 	else {
 		selRadius_ = lastSelRadius_ > 0.f ? lastSelRadius_ : 20.f;
 	}
+	if (auto* s = Setting::get()) {
+		s->setCaptureSelRadius(static_cast<int>(std::lround(selRadius_)));
+		if (lastSelRadius_ > 0.f)
+			s->setCaptureLastSelRadius(static_cast<int>(std::lround(lastSelRadius_)));
+	}
 	makeLayout();
 	win->refresh();
 }
@@ -2136,6 +2193,13 @@ bool CutMask::onInfoMove(POINT pos)
 
 void CutMask::onInfoUp()
 {
+	if (infoDrag_ == InfoHit::RadiusSlider) {
+		if (auto* s = Setting::get()) {
+			const int r = static_cast<int>(std::lround(selRadius_));
+			s->setCaptureSelRadius(r);
+			if (r > 0) s->setCaptureLastSelRadius(r);
+		}
+	}
 	infoDrag_ = InfoHit::None;
 }
 
@@ -2269,7 +2333,6 @@ void CutMask::clearRect()
 	radiusValueLayout = nullptr;
 	hideLabel = false;
 	lockRatio_ = 0.f;
-	selRadius_ = 0.f;
 	selShadowW_ = 0;
 	lockBtnRect = radiusBtnRect = radiusSliderRect = radiusValueRect = {};
 	shadowBtnRect = shadowSwatchRect = splitterRect = {};
@@ -2936,7 +2999,8 @@ bool CutMask::applyExportEffects(std::vector<BYTE>& pixels, int& cw, int& ch) co
 	const int pad = selShadowW_ > 0 ? selShadowW_ * 2 : 0;
 	const int outW = cw + pad * 2;
 	const int outH = ch + pad * 2;
-	const float rad = clampRadiusToRect(selRadius_, (float)cw, (float)ch);
+	// 导出圆角按选区所在屏幕 DPI 换算为物理像素，与屏幕预览（paintDim / paintBorder）保持 1:1 一致
+	const float rad = clampRadiusToRect(selRadius_ * selectionDpi(), (float)cw, (float)ch);
 
 	D2D1_BITMAP_PROPERTIES1 srcProp{
 		.pixelFormat{ DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED },
@@ -2962,6 +3026,7 @@ bool CutMask::applyExportEffects(std::vector<BYTE>& pixels, int& cw, int& ch) co
 	ctx->GetTarget(oldTarget.GetAddressOf());
 	ctx->SetTarget(tgtBmp.Get());
 	ctx->BeginDraw();
+	ctx->SetTransform(D2D1::Matrix3x2F::Identity());
 	ctx->Clear(D2D1::ColorF(0.f, 0.f, 0.f, 0.f));
 
 	const D2D1_RECT_F hole{
