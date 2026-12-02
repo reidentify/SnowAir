@@ -21,6 +21,7 @@
 #include "Translate/BergamotEngine.h"
 #include "Plugin/PluginHost.h"
 #include "SingleInstance.h"
+#include "Tool/DpiUtil.h"
 
 std::unique_ptr<App> app;
 
@@ -270,11 +271,15 @@ void App::captureFullScreenSilent()
 	}
 	auto pixels = ScreenCapture::captureOrGdi(sx, sy, sw, sh);
 	if (pixels.empty()) return;
+	auto* st = Setting::get();
+	if (const int r = st->getCaptureSelRadius(); r > 0) {
+		const float dpi = DpiUtil::dpiForRect(RECT{ sx, sy, sx + sw, sy + sh });
+		Util::applyRoundedCornersBgra(pixels, sw, sh, static_cast<float>(r) * dpi);
+	}
 
 	// 文件名与「功能设置 → 文件输出 → 手动保存文件名格式」同一套模板（默认 SnowAir_{{YYYY-MM-DD_HH-mm-ss}}），
 	// 落到 图片\SnowAir 下；扩展名与编码取「保存格式」（PNG/JPEG/WebP/BMP）。
 	// 「仅复制图片」档不落盘
-	auto* st = Setting::get();
 	const int action = st->getCaptureFinishAction();
 	const std::wstring ext = Util::extensionFromSaveFormat(st->getSaveFormat());
 	const std::wstring path = (action != 3) ? Util::buildSavePath(
@@ -336,6 +341,10 @@ void App::captureFocusedWindowSilent()
 	if (appName.empty() && ownWindow) appName = L"SnowAir";
 	auto pixels = ScreenCapture::captureOrGdi(rc.left, rc.top, w, h);
 	if (pixels.empty()) return;
+	if (const int r = Setting::get()->getCaptureSelRadius(); r > 0) {
+		const float dpi = DpiUtil::dpiForRect(rc);
+		Util::applyRoundedCornersBgra(pixels, w, h, static_cast<float>(r) * dpi);
+	}
 
 	const std::wstring ext = Util::extensionFromSaveFormat(Setting::get()->getSaveFormat());
 	// 文件名走「手动保存文件名格式」（已并入原焦点窗口格式），仍支持 {{FOCUS_WINDOW_APP_NAME}}
@@ -377,6 +386,10 @@ void App::captureLastRegionSilent()
 
 	auto pixels = ScreenCapture::captureOrGdi(rx, ry, rw, rh);
 	if (pixels.empty()) return;
+	if (const int r = Setting::get()->getCaptureSelRadius(); r > 0) {
+		const float dpi = DpiUtil::dpiForRect(RECT{ rx, ry, rx + rw, ry + rh });
+		Util::applyRoundedCornersBgra(pixels, rw, rh, static_cast<float>(r) * dpi);
+	}
 
 	// 与区域截图收工一致：按「截图完成执行」三档决定存不存文件、剪贴板放位图还是文件
 	const int action = Setting::get()->getCaptureFinishAction();

@@ -45,6 +45,9 @@ public:
 	static std::vector<BYTE> captureScreen(const int x, const int y, const int w, const int h);
 	// BGRA（自上而下、行紧凑）双线性缩放到目标尺寸；OCR 前放大/加边用
 	static std::vector<BYTE> scaleBGRA(const BYTE* src, int sw, int sh, int dw, int dh);
+	// 纯 CPU 抗锯齿圆角裁切（只处理四个 R×R 角落，不拉起 D2D/D3D 设备，供静默截图等低内存路径复用）；
+	// 输出保持预乘 BGRA，可直接交给 saveToFile / saveToClipboard。
+	static void applyRoundedCornersBgra(std::vector<BYTE>& pixels, int w, int h, float radiusPx);
 	// 把文件路径以 CF_HDROP 写进剪切板，粘贴到资源管理器/聊天窗口就是一个文件
 	static void addFileToClipboard(const std::wstring& filePath);
 	// 同上，但带「剪切」语义（Preferred DropEffect = MOVE）：粘到资源管理器是移动文件

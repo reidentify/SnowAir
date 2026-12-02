@@ -391,6 +391,41 @@ void testVisualCardLayerRecovery()
 		check(cards.empty(),
 			"VisualCard(Negative): full-width (>90%) container never triggers redundant trim");
 	}
+
+	// Scenario 15: Chrome Downloads narrow "今天" heading (user image_2.png regression!)
+	// Top of "今" has only 4..12 lit pixels out of 1021px card width (0.39%..1.17%!),
+	// which used to be missed by coarse 15px X-sampling + 1.5% threshold and sliced in half!
+	{
+		const int W = 1920, H = 240;
+		auto buf = makeFrame(W, H, 31, 31, 31); // #1f1f1f outer page bg
+		// Simulate "今天" heading at x=[451..493], y=[20..38]:
+		// Top apex rows y=20..27 have only 4..10 bright pixels (0.4%..1.0% of 1021px card width)
+		fillRect(buf, W, 459, 20, 463, 24, 220, 220, 220); // 4px apex of 人-roof in "今"
+		fillRect(buf, W, 456, 24, 466, 28, 220, 220, 220); // 10px diagonal roof
+		fillRect(buf, W, 451, 28, 493, 38, 220, 220, 220); // 42px lower body of "今天"
+		// Download card at x=[450..1471], y=[67..214] (#292a2d -> BGRA 45,42,41)
+		fillRect(buf, W, 450, 67, 1471, 214, 45, 42, 41);
+		fillRect(buf, W, 500, 90, 900, 120, 210, 210, 210); // filename text inside card
+
+		BgFrameView view{ buf.data(), W, H, W * 4, 0, 0 };
+		const Box rowBox{ 0, 0, W, H };
+		const Pt cursorOnCard{ 900, 140 };
+		const auto cards = probeVisualCardBoxes(view, rowBox, cursorOnCard);
+		bool foundPureCard = false;
+		bool foundIntactHeadingAndCard = false;
+		for (const Box& c : cards) {
+			if (c.left == 450 && c.right == 1471 && c.top == 67 && c.bottom == 214) {
+				foundPureCard = true;
+			}
+			if (c.left == 450 && c.right == 1471 && c.top == 20 && c.bottom == 214) {
+				foundIntactHeadingAndCard = true;
+			}
+		}
+		check(foundPureCard,
+			"VisualCard(TodayHeading): cleanly isolates pure card [450..1471, 67..214]");
+		check(foundIntactHeadingAndCard,
+			"VisualCard(TodayHeading): preserves 100% intact narrow '今天' heading from y=20 (never sliced!)");
+	}
 }
 
 } // namespace

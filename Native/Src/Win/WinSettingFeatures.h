@@ -26,6 +26,7 @@ private:
 	void deferRebuildTab(int index);
 	// 「恢复默认」的置灰：当前子页各项都还在出厂值 → 灰字且点击不做事（与外观页同款口径）
 	void syncRestoreState();
+	void refreshCaptureRadiusPreview();
 
 	// —— 鼠标轨迹 / 单击效果预览 ——
 	// 预览层是一块盖在设置页上的透明 Canvas：高亮圆、跟随线条、单击波纹/光标放大
@@ -53,6 +54,12 @@ private:
 	SettingUi::SegmentedPillsRef segPills;   // 分段胶囊 Tab（滑动指示）
 	Ling::Button* restoreBtn{ nullptr };
 	int tabIndex{ 0 };
+	// 截图圆角设置控件（Tab 0 重建时清零，避免悬垂指针）
+	Ling::Button* capRadiusSw_{ nullptr };
+	Ling::Slider* capRadiusSlider_{ nullptr };
+	Ling::TextBox* capRadiusInput_{ nullptr };
+	Ling::Node* capRadiusPreview_{ nullptr };
+	Ling::Label* capRadiusPreviewLab_{ nullptr };
 	// 预览触发区：整张卡片都生效（选了效果后不必再对准某块空白）
 	Ling::Node* trailPreviewArea_{ nullptr };
 	Ling::Node* clickPreviewArea_{ nullptr };

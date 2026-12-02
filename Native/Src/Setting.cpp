@@ -1929,6 +1929,8 @@ void Setting::normalizeConfigSections()
         ensureType(features, L"trayCustomColor", JsonValueType::Number);
         ensureType(features, L"pinBorderColor", JsonValueType::Number);
         ensureType(features, L"mouseHighlightColor", JsonValueType::Number);
+        ensureType(features, L"captureSelRadius", JsonValueType::Number);
+        ensureType(features, L"captureLastSelRadius", JsonValueType::Number);
     }
 }
 
@@ -2240,6 +2242,8 @@ void Setting::restoreFunctionScreenshotDefaults()
 	setCancelConfirmDialog(false);
 	setAutoSaveAfterCapture(false);
 	setCaptureFinishAction(0);
+	setCaptureSelRadius(0);
+	setCaptureLastSelRadius(20);
 	setSaveFormat(L"PNG (*.png)");
 	setManualSaveFormat(L"");
 	setAutoSaveFormat(L"");
@@ -2326,7 +2330,8 @@ bool Setting::functionScreenshotAtDefaults()
 	const bool runAsAdminDefault = Util::isBuiltinAdminAccount() || !getRunAsAdmin();
 	return getAutoStart() && runAsAdminDefault
 		&& getFindWindowElements() && !getCancelConfirmDialog() && !getAutoSaveAfterCapture()
-		&& getCaptureFinishAction() == 0 && getSaveFormat() == L"PNG (*.png)"
+		&& getCaptureFinishAction() == 0 && getCaptureSelRadius() == 0
+		&& getCaptureLastSelRadius() == 20 && getSaveFormat() == L"PNG (*.png)"
 		&& getManualSaveFormat().empty() && getAutoSaveFormat().empty()
 		&& getVideoRecordFormat().empty() && getTrayClickAction() == 0
 		&& getDemoDefaultTool() == 0 && getDemoEdgeBehavior() == 0

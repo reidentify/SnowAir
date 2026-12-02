@@ -248,10 +248,15 @@ void WinImageEdit::onCreated()
     SettingTheme::apply(Setting::get() ? Setting::get()->getAppTheme() : 0);
     ImageEditTheme::apply();
 
-    // 原生标题栏明暗跟随主题（Win10 1809+，属性 20 = DWMWA_USE_IMMERSIVE_DARK_MODE）
+    // 原生标题栏明暗与底色跟随主题（属性 20/19 = IMMERSIVE_DARK_MODE，属性 35 = DWMWA_CAPTION_COLOR）
     if (hwnd) {
         BOOL dark = ImageEditTheme::dark ? TRUE : FALSE;
-        DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
+        if (FAILED(DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark)))) {
+            DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark));
+        }
+        const uint32_t c = ImageEditTheme::windowBg;
+        COLORREF captionColor = RGB((c >> 24) & 0xFF, (c >> 16) & 0xFF, (c >> 8) & 0xFF);
+        DwmSetWindowAttribute(hwnd, 35, &captionColor, sizeof(captionColor));
     }
 
     body->setBg(ImageEditTheme::windowBg);

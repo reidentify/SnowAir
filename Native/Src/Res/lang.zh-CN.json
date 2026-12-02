@@ -499,6 +499,10 @@
     "finishCopyOnly": "仅复制图片",
 
     "captureFinishActionTip": "选择「仅复制图片」时，不保存文件、截图仅进剪贴板",
+    "captureRoundCorner": "截图圆角",
+    "captureRoundCornerRadius": "圆角弧度",
+    "captureRoundCornerPreview": "圆角效果预览",
+    "captureRoundCornerTip": "默认给截出的图片添加圆角（与框选顶部信息栏的圆角设置实时同步，并支持静默截图）；PNG/WebP 保留透明四角，JPEG/BMP 与旧版剪贴板以白底填充",
     "cancelConfirmDialog": "“取消”弹窗",
     "dateVar": "日期变量",
     "focusAppVar": "焦点窗口应用名",
