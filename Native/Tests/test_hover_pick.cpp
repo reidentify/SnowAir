@@ -323,8 +323,9 @@ void testVisualCardLayerRecovery()
 			check(equal(ladder[0], textLeaf), "VisualCard(Downloads): level 0 stays textLeaf");
 			check(width(ladder[1]) == 302 && height(ladder[1]) == 34,
 				"VisualCard(Downloads): level 1 recovers exact 302x34 centered card");
-			check(width(ladder[2]) == 302 && height(ladder[2]) == 49,
-				"VisualCard(Downloads): level 2 recovers 302x49 heading+card block");
+			check(ladder[2].left <= 445 && ladder[2].right >= 779 && ladder[2].top <= 205
+				&& ladder[2].bottom >= 264 && ladder[2].bottom <= 265,
+				"VisualCard(Downloads): level 2 wraps heading+card with clean breathing room around heading");
 			check(equal(ladder[3], rowBox), "VisualCard(Downloads): level 3 preserves original 1024x65 UIA row");
 		}
 
@@ -364,7 +365,7 @@ void testVisualCardLayerRecovery()
 		const auto cards = probeVisualCardBoxes(view, mainBox, cursorInBoxGap);
 		bool foundContent = false, foundCard = false;
 		for (const Box& c : cards) {
-			if (c.left == 243 && c.right == 781 && c.top == 2 && c.bottom == 442) foundContent = true;
+			if (c.left <= 243 && c.right >= 781 && c.top <= 2 && c.bottom == 442) foundContent = true;
 			if (c.left == 243 && c.right == 781 && c.top == 23 && c.bottom == 442) foundCard = true;
 		}
 		check(foundContent && foundCard,
@@ -392,14 +393,14 @@ void testVisualCardLayerRecovery()
 			"VisualCard(Negative): full-width (>90%) container never triggers redundant trim");
 	}
 
-	// Scenario 15: Chrome Downloads narrow "今天" heading (user image_2.png regression!)
-	// Top of "今" has only 4..12 lit pixels out of 1021px card width (0.39%..1.17%!),
-	// which used to be missed by coarse 15px X-sampling + 1.5% threshold and sliced in half!
+	// Scenario 15: Chrome Downloads narrow "今天" heading + rounded-corner safe breathing room!
+	// Both full-width (<downloads-item> 1920x214) AND CSS-margin-top (1920x194 starting at y=20)
+	// must isolate the pure card [450..1471, 67..214] AND keep >=20px top/left/right padding around "今天"
+	// so even 25px-50px rounded screenshot corners NEVER clip a single pixel of "今" or "天"!
 	{
 		const int W = 1920, H = 240;
 		auto buf = makeFrame(W, H, 31, 31, 31); // #1f1f1f outer page bg
 		// Simulate "今天" heading at x=[451..493], y=[20..38]:
-		// Top apex rows y=20..27 have only 4..10 bright pixels (0.4%..1.0% of 1021px card width)
 		fillRect(buf, W, 459, 20, 463, 24, 220, 220, 220); // 4px apex of 人-roof in "今"
 		fillRect(buf, W, 456, 24, 466, 28, 220, 220, 220); // 10px diagonal roof
 		fillRect(buf, W, 451, 28, 493, 38, 220, 220, 220); // 42px lower body of "今天"
@@ -408,23 +409,35 @@ void testVisualCardLayerRecovery()
 		fillRect(buf, W, 500, 90, 900, 120, 210, 210, 210); // filename text inside card
 
 		BgFrameView view{ buf.data(), W, H, W * 4, 0, 0 };
-		const Box rowBox{ 0, 0, W, H };
 		const Pt cursorOnCard{ 900, 140 };
-		const auto cards = probeVisualCardBoxes(view, rowBox, cursorOnCard);
+		const auto cards = probeVisualCardBoxes(view, Box{ 0, 0, W, 214 }, cursorOnCard);
 		bool foundPureCard = false;
-		bool foundIntactHeadingAndCard = false;
+		bool foundPaddedHeadingAndCard = false;
 		for (const Box& c : cards) {
 			if (c.left == 450 && c.right == 1471 && c.top == 67 && c.bottom == 214) {
 				foundPureCard = true;
 			}
-			if (c.left == 450 && c.right == 1471 && c.top == 20 && c.bottom == 214) {
-				foundIntactHeadingAndCard = true;
+			// Must keep >=16px top & symmetric left/right breathing room around "今天" (at x=451, y=20)
+			if (c.left <= 434 && c.right >= 1487 && c.top <= 4 && c.bottom >= 214) {
+				foundPaddedHeadingAndCard = true;
 			}
 		}
 		check(foundPureCard,
 			"VisualCard(TodayHeading): cleanly isolates pure card [450..1471, 67..214]");
-		check(foundIntactHeadingAndCard,
-			"VisualCard(TodayHeading): preserves 100% intact narrow '今天' heading from y=20 (never sliced!)");
+		check(foundPaddedHeadingAndCard,
+			"VisualCard(TodayHeading): gives narrow '今天' heading >=16px breathing room so rounded corners never clip it");
+
+		// Scenario 16: Pre-centered / narrow-window <downloads-item> (leftMargin=0, 1021x214)
+		// must STILL split out pure card [450..1471, 67..214] without "今天"!
+		const auto preCentered = probeVisualCardBoxes(view, Box{ 450, 0, 1471, 214 }, cursorOnCard);
+		bool preFoundCard = false;
+		for (const Box& c : preCentered) {
+			if (c.left == 450 && c.right == 1471 && c.top == 67 && c.bottom == 214) {
+				preFoundCard = true;
+			}
+		}
+		check(preFoundCard,
+			"VisualCard(PreCentered): pre-centered container (leftMargin=0) still splits pure card from floating heading");
 	}
 }
 

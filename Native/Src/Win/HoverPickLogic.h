@@ -544,9 +544,11 @@ inline std::vector<Box> probeVisualCardBoxes(
 		return Rgb{ bs[mid], gs[mid], rs[mid] };
 	};
 
-	const Rgb bgL = colMedian(lxSamp);
-	const Rgb bgR = colMedian(rxSamp);
-	if (colorDiff(bgL, bgR) > kTol) return out;
+	bool hasSideMargins = false;
+	Rgb bgL{}, bgR{};
+	long trimL = x0;
+	long trimR = x1;
+	long innerW = w;
 
 	auto colUniformCount = [&](long x, Rgb bg) -> size_t {
 		size_t ok = 0;
@@ -555,63 +557,99 @@ inline std::vector<Box> probeVisualCardBoxes(
 		}
 		return ok;
 	};
-	if (colUniformCount(lxSamp, bgL) * 10 < ys.size() * 9) return out;
-	if (colUniformCount(rxSamp, bgR) * 10 < ys.size() * 9) return out;
 
-	long trimL = lxSamp;
-	for (long x = lxSamp; x < x1; ++x) {
-		size_t diff = 0;
-		for (long y : ys) {
-			if (colorDiff(pixelAt(x, y), bgL) > kTol) ++diff;
-		}
-		if (diff * 100 > ys.size() * 3) {
-			trimL = x;
-			break;
-		}
-	}
-	long trimRInc = rxSamp;
-	for (long x = rxSamp; x >= x0; --x) {
-		size_t diff = 0;
-		for (long y : ys) {
-			if (colorDiff(pixelAt(x, y), bgR) > kTol) ++diff;
-		}
-		if (diff * 100 > ys.size() * 3) {
-			trimRInc = x;
-			break;
-		}
-	}
-	long trimR = trimRInc + 1;
-	const long leftMargin = trimL - x0;
-	const long rightMargin = x1 - trimR;
-	long innerW = trimR - trimL;
-	if (leftMargin < 20 || rightMargin < 20 || innerW < 60 || innerW * 10 > w * 9) return out;
-
-	// 像素级向外微调左右边界：防止窄标题（如长列表顶部仅 20px 高的"今天"）被粗采样列裁掉 1~2px
-	auto colHasInkExact = [&](long x, Rgb bg) -> bool {
-		int hits = 0;
-		for (long y = y0; y < y1; ++y) {
-			if (colorDiff(pixelAt(x, y), bg) > kTol) {
-				if (++hits >= 2) return true;
+	const Rgb candBgL = colMedian(lxSamp);
+	const Rgb candBgR = colMedian(rxSamp);
+	if (colorDiff(candBgL, candBgR) <= kTol) {
+		if (colUniformCount(lxSamp, candBgL) * 10 >= ys.size() * 9
+			&& colUniformCount(rxSamp, candBgR) * 10 >= ys.size() * 9) {
+			long tL = lxSamp;
+			for (long x = lxSamp; x < x1; ++x) {
+				size_t diff = 0;
+				for (long y : ys) {
+					if (colorDiff(pixelAt(x, y), candBgL) > kTol) ++diff;
+				}
+				if (diff * 100 > ys.size() * 3) {
+					tL = x;
+					break;
+				}
+			}
+			long tRInc = rxSamp;
+			for (long x = rxSamp; x >= x0; --x) {
+				size_t diff = 0;
+				for (long y : ys) {
+					if (colorDiff(pixelAt(x, y), candBgR) > kTol) ++diff;
+				}
+				if (diff * 100 > ys.size() * 3) {
+					tRInc = x;
+					break;
+				}
+			}
+			long tR = tRInc + 1;
+			if ((tL - x0) >= 20 && (x1 - tR) >= 20 && (tR - tL) >= 60 && (tR - tL) * 10 <= w * 9) {
+				// 像素级向外微调左右边界：防止窄标题（如长列表顶部仅 20px 高的"今天"）被粗采样列裁掉 1~2px
+				auto colHasInkExact = [&](long x, Rgb bg) -> bool {
+					int hits = 0;
+					for (long y = y0; y < y1; ++y) {
+						if (colorDiff(pixelAt(x, y), bg) > kTol) {
+							if (++hits >= 2) return true;
+						}
+					}
+					return false;
+				};
+				const long minTrimL = x0 + inset + 1;
+				const long maxTrimR = x1 - inset - 1;
+				for (int step = 0; step < 32 && tL > minTrimL; ++step) {
+					if (!colHasInkExact(tL - 1, candBgL)) break;
+					--tL;
+				}
+				for (int step = 0; step < 32 && tR < maxTrimR; ++step) {
+					if (!colHasInkExact(tR, candBgR)) break;
+					++tR;
+				}
+				if ((tL - x0) >= 20 && (x1 - tR) >= 20 && (tR - tL) >= 60 && (tR - tL) * 10 <= w * 9) {
+					hasSideMargins = true;
+					bgL = candBgL;
+					bgR = candBgR;
+					trimL = tL;
+					trimR = tR;
+					innerW = trimR - trimL;
+				}
 			}
 		}
-		return false;
-	};
-	const long minTrimL = x0 + inset + 1;
-	const long maxTrimR = x1 - inset - 1;
-	long refTrimL = trimL;
-	for (int step = 0; step < 32 && refTrimL > minTrimL; ++step) {
-		if (!colHasInkExact(refTrimL - 1, bgL)) break;
-		--refTrimL;
 	}
-	long refTrimR = trimR;
-	for (int step = 0; step < 32 && refTrimR < maxTrimR; ++step) {
-		if (!colHasInkExact(refTrimR, bgR)) break;
-		++refTrimR;
+
+	// 兜底：若容器本身已居中/窄窗（左右留白 < 20px，如 1022px 宽的 <downloads-item>），
+	// 检查顶部右侧是否存在纯色页底带；若存在，则仍允许 Pass 2 沿纯底空白带把「纯卡片」从上方窄标题里分离出来。
+	if (!hasSideMargins) {
+		const long probeX0 = x0 + w / 2;
+		const long probeX1 = x1 - inset;
+		const long probeY = (std::min)(y1 - 1, y0 + 2);
+		if (probeX1 - probeX0 < 40 || h < 60) return out;
+		const long pStep = (std::max)(1L, (probeX1 - probeX0) / 32);
+		std::vector<uint8_t> bs, gs, rs;
+		for (long x = probeX0; x < probeX1; x += pStep) {
+			const Rgb c = pixelAt(x, probeY);
+			bs.push_back(c.b); gs.push_back(c.g); rs.push_back(c.r);
+		}
+		if (bs.size() < 8) return out;
+		const size_t mid = bs.size() / 2;
+		std::nth_element(bs.begin(), bs.begin() + static_cast<std::ptrdiff_t>(mid), bs.end());
+		std::nth_element(gs.begin(), gs.begin() + static_cast<std::ptrdiff_t>(mid), gs.end());
+		std::nth_element(rs.begin(), rs.begin() + static_cast<std::ptrdiff_t>(mid), rs.end());
+		const Rgb candTop{ bs[mid], gs[mid], rs[mid] };
+		size_t uniformTop = 0, totalTop = 0;
+		for (long x = probeX0; x < probeX1; x += pStep) {
+			++totalTop;
+			if (colorDiff(pixelAt(x, probeY), candTop) <= kTol) ++uniformTop;
+		}
+		if (uniformTop * 20 < totalTop * 19) return out; // 顶部右半须 >=95% 纯底色
+		bgL = bgR = candTop;
+		trimL = x0;
+		trimR = x1;
+		innerW = w;
 	}
-	trimL = refTrimL;
-	trimR = refTrimR;
-	innerW = trimR - trimL;
-	if ((trimL - x0) < 20 || (x1 - trimR) < 20 || innerW < 60 || innerW * 10 > w * 9) return out;
+
 	if (cx < trimL || cx >= trimR) return out;
 
 	const long stepX = (std::max)(1L, innerW / 64);
@@ -622,22 +660,25 @@ inline std::vector<Box> probeVisualCardBoxes(
 
 	// 精确逐像素判空：一行内只要有 >=2 个非底色像素（或左右 3px 边带有 1px 卡片边框），就绝不当作空行。
 	// 彻底避免宽卡片（如 1022px）顶部的窄标题（"今天"仅 42px 宽、上部笔画仅 0.4%~1.3%）被比例阈值腰斩。
-	const long leftEdgeEnd = (std::min)(trimR, trimL + 3);
-	const long rightEdgeStart = (std::max)(trimL, trimR - 3);
-	auto rowHasInkExact = [&](long y) -> bool {
-		for (long x = trimL; x < leftEdgeEnd; ++x) {
+	auto rowHasInkExactRange = [&](long y, long rx0, long rx1) -> bool {
+		const long le = (std::min)(rx1, rx0 + 3);
+		const long rs = (std::max)(rx0, rx1 - 3);
+		for (long x = rx0; x < le; ++x) {
 			if (colorDiff(pixelAt(x, y), bgL) > kTol) return true;
 		}
-		for (long x = rightEdgeStart; x < trimR; ++x) {
+		for (long x = rs; x < rx1; ++x) {
 			if (colorDiff(pixelAt(x, y), bgR) > kTol) return true;
 		}
 		int hits = 0;
-		for (long x = trimL; x < trimR; ++x) {
+		for (long x = rx0; x < rx1; ++x) {
 			if (colorDiff(pixelAt(x, y), bgL) > kTol) {
 				if (++hits >= 2) return true;
 			}
 		}
 		return false;
+	};
+	auto rowHasInkExact = [&](long y) -> bool {
+		return rowHasInkExactRange(y, trimL, trimR);
 	};
 	auto rowDenseRatio = [&](long y) -> float {
 		size_t diff = 0;
@@ -655,22 +696,98 @@ inline std::vector<Box> probeVisualCardBoxes(
 		return rowInk[static_cast<size_t>(i)] == 0;
 	};
 
-	// Pass 1：从外向内精确裁剪纯底色留白，完整保留窄标题 + 卡片整体（零裁字）
 	long top1 = 0;
 	while (top1 < h && isBlankRow(top1)) ++top1;
 	long bot1 = h;
 	while (bot1 > top1 && isBlankRow(bot1 - 1)) --bot1;
 	const long cyOff = cy - y0;
-	if (bot1 - top1 >= 20 && cyOff >= top1 && cyOff < bot1) {
+
+	// Pass 1：仅在左右存在居中留白时发射「标题 + 卡片」整体框。
+	// 若顶边不是实心卡片/横框线（rowDenseRatio < 45%，即上方是漂浮在页底的"今天"之类窄标题），
+	// 为其保留干净对称的纯页底呼吸留白（仅在已验证纯底色区域内），避免文字死贴 (0,0) 在开启圆角截图时被圆弧削掉！
+	if (hasSideMargins && bot1 - top1 >= 20 && cyOff >= top1 && cyOff < bot1) {
+		bool pass1TopDense = false;
+		for (long i = top1; i < (std::min)(bot1, top1 + 4); ++i) {
+			if (rowDenseRatio(y0 + i) >= 0.45f) { pass1TopDense = true; break; }
+		}
+		long pL = trimL;
+		long pR = trimR;
+		long pTop = y0 + top1;
+		long pBot = y0 + bot1;
+
+		if (!pass1TopDense) {
+			constexpr long kDesiredPad = 20;
+			constexpr long kMaxPad = 24;
+			constexpr long kSafeGap = 6;
+
+			// 1) 上留白：优先用容器内已有的纯空白 top1；若容器贴着标题起算（如 CSS margin-top），
+			//    仅向上借用帧内紧邻的纯页底空白行（碰到任何异色/工具栏立刻留 6px 安全间距停住）。
+			long padTop = (std::min)(top1, kMaxPad);
+			if (padTop < kDesiredPad && y0 > 0) {
+				long blankAbove = 0;
+				bool hitInk = false;
+				const long maxScan = (std::min)(y0, kDesiredPad + kSafeGap + 4);
+				for (long d = 1; d <= maxScan; ++d) {
+					if (rowHasInkExact(y0 - d)) { hitInk = true; break; }
+					++blankAbove;
+				}
+				const long usable = hitInk ? (std::max)(0L, blankAbove - kSafeGap) : blankAbove;
+				padTop += (std::min)(usable, kDesiredPad - padTop);
+			}
+			pTop = y0 + top1 - padTop;
+
+			// 2) 左右对称纯页底留白：保护左上角"今"字远离圆角弧线，同时不把宽度撑回整行（<=90%）
+			const long wantSide = (std::min)(kMaxPad, (std::max)(padTop, 16L));
+			auto colBlankInBand = [&](long x, Rgb bg) -> bool {
+				for (long y = pTop; y < pBot; ++y) {
+					if (colorDiff(pixelAt(x, y), bg) > kTol) return false;
+				}
+				return true;
+			};
+			long availL = 0;
+			for (long d = 1; d <= wantSide && (trimL - d) > (x0 + inset); ++d) {
+				if (!colBlankInBand(trimL - d, bgL)) break;
+				++availL;
+			}
+			long availR = 0;
+			for (long d = 0; d < wantSide && (trimR + d) < (x1 - inset); ++d) {
+				if (!colBlankInBand(trimR + d, bgR)) break;
+				++availR;
+			}
+			long padSide = (std::min)(wantSide, (std::min)(availL, availR));
+			const long maxSideByWidth = (w * 9 / 10 - innerW) / 2;
+			if (maxSideByWidth < padSide) padSide = (std::max)(0L, maxSideByWidth);
+			pL = trimL - padSide;
+			pR = trimR + padSide;
+
+			// 3) 下留白：优先用容器内已有纯空白；不足时仅向下借用至下一卡片前保留 >=6px 间距
+			const long insideBot = h - bot1;
+			long padBot = (std::min)(insideBot, padSide);
+			if (padBot < (std::min)(padSide, 14L) && y1 < frame.height) {
+				const long wantBot = (std::min)(padSide, 14L);
+				long blankBelow = 0;
+				bool hitInk = false;
+				const long maxScan = (std::min)(static_cast<long>(frame.height) - y1, wantBot + kSafeGap + 4);
+				for (long d = 0; d < maxScan; ++d) {
+					if (rowHasInkExactRange(y1 + d, pL, pR)) { hitInk = true; break; }
+					++blankBelow;
+				}
+				const long usable = hitInk ? (std::max)(0L, blankBelow - kSafeGap) : blankBelow;
+				padBot += (std::min)(usable, wantBot - padBot);
+			}
+			pBot = y0 + bot1 + padBot;
+		}
+
 		out.push_back(Box{
-			trimL + frame.originX,
-			y0 + top1 + frame.originY,
-			trimR + frame.originX,
-			y0 + bot1 + frame.originY
+			pL + frame.originX,
+			pTop + frame.originY,
+			pR + frame.originX,
+			pBot + frame.originY
 		});
 	}
 
-	// Pass 2：沿 >=4px 纯底色空白带切出纯卡片本体（需有实心面或横向边框特征 >=45%）
+	// Pass 2：沿 >=4px 纯底色空白带切出纯卡片本体（需有实心面或横向边框特征 >=45%）。
+	// 贴合卡片自身边缘（0px 额外留白），不含上方漂浮标题（如"今天"），无论直角或圆角截图都干干净净。
 	if (cyOff >= top1 && cyOff < bot1) {
 		long cTop = top1;
 		long blank = 0;
@@ -730,7 +847,7 @@ inline std::vector<Box> probeVisualCardBoxes(
 }
 
 // 将视觉反推的居中卡片层级注入原始命中链（调用方随后走 clipAndNormalizePath 排序与去重）。
-// 按面积从小到大探测至多 2 个互不近似的宽容器，一旦成功补出居中卡片即停，兼顾精度与零开销。
+// 按面积从小到大探测至多 6 个互不近似的宽容器，一旦成功补出居中卡片即停，兼顾精度与零开销。
 inline std::vector<Box> enrichPathWithVisualCards(
 	const std::vector<Box>& rawPath,
 	const BgFrameView& frame,
@@ -764,7 +881,7 @@ inline std::vector<Box> enrichPathWithVisualCards(
 			out.insert(out.end(), cards.begin(), cards.end());
 			break;
 		}
-		if (probed.size() >= 2) break;
+		if (probed.size() >= 6) break;
 	}
 
 	return out;
