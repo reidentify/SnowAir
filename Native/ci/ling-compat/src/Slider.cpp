@@ -6,8 +6,8 @@
 
 namespace Ling {
 
-	// 逻辑像素常量（内部乘 dpi），风格同 ScrollerBox 的 sliderW/sliderMinH。
-	constexpr float trackH{ 1.f };     // 轨道粗细
+	// 逻辑像素常量（内部乘 dpi），与 SnowAir ToolbarTheme::sliderTrackH / sliderThumbR 对齐（轨 4 / 钮半径 7）。
+	constexpr float trackH{ 4.f };     // 轨道粗细
 	// 滚轮一格改变值域的 1/20（无 step 时）。
 	constexpr float wheelNotches{ 20.f };
 
@@ -41,10 +41,11 @@ namespace Ling {
 		visual.Children().InsertAtTop(shapeVisual);
 
 		auto weakThis = getWeakThis();
-		downTok  = win->onMouseDown .add([this, weakThis](POINT pos, bool isRight) { if (!weakThis.lock()) return; onDown(pos, isRight); });
-		moveTok  = win->onMouseMove .add([this, weakThis](POINT pos)               { if (!weakThis.lock()) return; onMove(pos); });
-		upTok    = win->onMouseUp   .add([this, weakThis](POINT pos, bool isRight) { if (!weakThis.lock()) return; onUp(pos, isRight); });
-		wheelTok = win->onMouseWheel.add([this, weakThis](POINT pos, float space)  { if (!weakThis.lock()) return; onWheel(pos, space); });
+		downTok        = win->onMouseDown  .add([this, weakThis](POINT pos, bool isRight) { if (!weakThis.lock()) return; onDown(pos, isRight); });
+		moveTok        = win->onMouseMove  .add([this, weakThis](POINT pos)               { if (!weakThis.lock()) return; onMove(pos); });
+		upTok          = win->onMouseUp    .add([this, weakThis](POINT pos, bool isRight) { if (!weakThis.lock()) return; onUp(pos, isRight); });
+		wheelTok       = win->onMouseWheel .add([this, weakThis](POINT pos, float space)  { if (!weakThis.lock()) return; onWheel(pos, space); });
+		captureLostTok = win->onCaptureLost.add([this, weakThis]()                        { if (!weakThis.lock()) return; dragging = false; });
 	}
 
 	Slider::~Slider()
@@ -53,10 +54,11 @@ namespace Ling {
 			ReleaseCapture();
 		}
 		if (win) {
-			win->onMouseDown .remove(downTok);
-			win->onMouseMove .remove(moveTok);
-			win->onMouseUp   .remove(upTok);
-			win->onMouseWheel.remove(wheelTok);
+			win->onMouseDown  .remove(downTok);
+			win->onMouseMove  .remove(moveTok);
+			win->onMouseUp    .remove(upTok);
+			win->onMouseWheel .remove(wheelTok);
+			win->onCaptureLost.remove(captureLostTok);
 		}
 	}
 

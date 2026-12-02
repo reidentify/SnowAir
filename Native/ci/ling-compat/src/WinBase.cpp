@@ -309,6 +309,13 @@ namespace Ling {
 		else if (msg == WM_KEYUP || msg == WM_SYSKEYUP) {
 			self->onKeyUp((UINT)wParam);
 		}
+		else if (msg == WM_HOTKEY) {
+			// CaptureEsc 通过 RegisterHotKey(hwnd, 1, 0, VK_ESCAPE) 接管截图/贴图期间的全局 ESC；
+			// 系统命中全局热键后只投递 WM_HOTKEY 而不再发 WM_KEYDOWN，必须在此转发给 onKeyDown。
+			const UINT vk = static_cast<UINT>(HIWORD(lParam));
+			if (vk != 0) self->onKeyDown(vk);
+			return 0;
+		}
 		// 以下四条都不吞消息，继续交给 DefWindowProc：
 		// WM_CHAR 由 WM_KEYDOWN 经 TranslateMessage 派生，IME 的组字结果也走这里；
 		// 拦下 WM_IME_STARTCOMPOSITION 会让输入法失去默认的组字窗口行为。

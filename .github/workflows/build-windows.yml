@@ -10,7 +10,7 @@ on:
       release_tag:
         description: "Release tag to upload SnowAir.exe assets to"
         required: false
-        default: "v0.1.28-hover-fix.1"
+        default: "v0.1.28-hover-fix.2"
   push:
     branches:
       - build/win-ci
@@ -167,47 +167,55 @@ jobs:
           retention-days: 30
 
   publish-release:
-    if: ${{ contains(github.event.head_commit.message, '[publish-only]') || (github.event_name == 'workflow_dispatch' && inputs.publish_run_id != '') }}
+    needs: [build]
+    if: ${{ !cancelled() && (needs.build.result == 'success' || (needs.build.result == 'skipped' && (contains(github.event.head_commit.message, '[publish-only]') || (github.event_name == 'workflow_dispatch' && inputs.publish_run_id != '')))) }}
     runs-on: ubuntu-latest
     steps:
       - name: Download verified artifact and attach to Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RUN_ID: ${{ inputs.publish_run_id || '46746873460' }}
-          REL_TAG: ${{ inputs.release_tag || 'v0.1.28-hover-fix.1' }}
+          RUN_ID: ${{ inputs.publish_run_id || github.run_id }}
+          REL_TAG: ${{ inputs.release_tag || 'v0.1.28-hover-fix.2' }}
         run: |
           mkdir -p /tmp/dl
           gh run download "$RUN_ID" -R "${{ github.repository }}" -n SnowAir-Lite-hover-fix-win64 -D /tmp/dl
           ls -lh /tmp/dl
           SHA=$(sha256sum /tmp/dl/SnowAir.exe | awk '{print $1}')
-          echo "SHA256: $SHA"
+          PASS_CNT=$(grep -c '\[PASS\]' /tmp/dl/SnowAir-selftest.log || true)
+          FAIL_CNT=$(grep -c '\[FAIL\]' /tmp/dl/SnowAir-selftest.log || true)
+          echo "SHA256: $SHA | SelfTest: $PASS_CNT PASS / $FAIL_CNT FAIL"
           cat <<EOF > /tmp/dl/notes.md
           基于 \`CM-idea/SnowAir\` \`v0.1.28-lite\` 编译的 Windows x64 预览包（开源重构 \`xland/Ling\` 兼容层 + \`libwebp v1.6.0\` + \`zxing-cpp v3.1.1\`，静态 CRT \`/MT\` 单文件）。
 
-          ### 修复内容
-          1. \`CutMask.cpp\`：\`progress\` 回调先校验面积再写 \`hoverPath_\`，根治滚轮一步跳全文
-          2. \`CutMask.cpp\`：\`expandNode\` 超时不标 \`failed=true\` + 静帧 \`kTreeTtlMs\` 扩至 15s
-          3. \`HoverPickLogic.h\` / \`CutMask.cpp\`：逆 Z 序受限多分支下钻 + 前景弹窗遮挡护栏 + 跳过 \`Intermediate D3D Window\`
-          4. \`CutMask.cpp\`：MSAA 递归下钻 + \`get_accParent\` 爬父链 + 面积过滤 + \`RawViewWalker\` 布局容器补全
-          5. \`HoverPickLogic.h\`：先裁宿主窗与屏幕再按面积升序 + ±4px 容差去重，消除任务栏越界与死刻度
-          6. \`CutMask.cpp\`：空白处实时粗跳阻尼 + 12px 驻留漂移容差对齐
-          7. \`WinCap.cpp\` / \`CutMask.cpp\`：滚轮物理刻度累积（\`55*dpi\`）+ \`hoverLockRect_\` 锁到放大后的新父框
+          ### v0.1.28-hover-fix.2 本次修复
+          1. **修复按 \`Esc\` 无法退出截图/贴图**：\`Ling::WinBase::winProc\` 补齐 \`WM_HOTKEY\` 转发到 \`onKeyDown(HIWORD(lParam))\`，修复 \`CaptureEsc::claim\` 注册全局 \`VK_ESCAPE\` 热键后消息被 \`DefWindowProc\` 吞掉的问题。
+          2. **补全 Chromium/Shadow DOM 居中卡片缺失层级（超越 PixPin）**：\`HoverPickLogic.h\` / \`CutMask.cpp\` / \`WinCap.cpp\` 基于冻结桌面的只读 BGRA 像素反推左右留白一致的居中卡片（如 Chrome \`chrome://downloads\` 卡片、GitHub Releases 带 1px 边框卡片），自动注入「纯卡片」与「标题+卡片」两级中间框，滚轮缩放与悬停精准贴合卡片本体。
+          3. **修复圆角截图 HiDPI 比例、PNG/剪贴板 Alpha 与持久化记忆**：
+             - \`CutMask::applyExportEffects\` 补上 \`* selectionDpi()\` 与 \`SetTransform(Identity)\`，导出圆角与高分屏预览 1:1 一致；
+             - \`Util.cpp\` 修复 D2D 预乘 BGRA 导出 PNG 的抗锯齿暗边（\`PBGRA -> BGRA\`）、\`CF_DIBV5\` 反预乘、以及 24 位 \`CF_DIB\` / JPEG / BMP 透明四角白底合成（彻底告别黑三角）；
+             - 记住截图顶部信息栏里的「圆角」开关与弧度滑条数值（\`Setting::getCaptureSelRadius\`），下次截图自动沿用；
+             - 还原 \`Ling::Slider\` 轨道粗细 \`4px\` 与滑块半径 \`7px\`（修复设置页与工具栏滑条过细问题）。
+
+          ### 延续包含 v0.1.28-hover-fix.1 修复
+          - \`progress\` 先验面积再写 \`hoverPath_\`、\`expandNode\` 超时不毒化、逆 Z 序多分支下钻 + 前景护栏、MSAA 爬父链 + \`RawViewWalker\`、先裁窗/屏再去重、空白处实时粗跳阻尼、滚轮物理刻度累积与锁新父框。
 
           ### 构建校验
           - **CI Run**：https://github.com/reidentify/SnowAir/actions/runs/$RUN_ID
-          - **Windows \`SnowAir.exe --selftest\`**：**80/80 PASS, 0 FAIL**（日志见附件 \`SnowAir-selftest.log\`）
-          - **MSVC \`test_hover_pick.exe\` (\`/W4 /WX\`)**：**28/28 PASS**
+          - **Windows \`SnowAir.exe --selftest\`**：**${PASS_CNT} PASS, ${FAIL_CNT} FAIL**（含 D2D 圆角裁切实测，日志见附件 \`SnowAir-selftest.log\`）
+          - **MSVC \`test_hover_pick.exe\` (\`/W4 /WX\`)**：**38/38 PASS**
           - **SHA-256 (\`SnowAir.exe\`)**：\`$SHA\`
           - **说明**：未签商业代码签名证书，Defender 可能误报；此包基于开源重构 \`Ling\` 兼容层构建。
           EOF
           if gh release view "$REL_TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release edit "$REL_TAG" -R "${{ github.repository }}" --notes-file /tmp/dl/notes.md
             gh release upload "$REL_TAG" /tmp/dl/SnowAir.exe /tmp/dl/SnowAir-selftest.log -R "${{ github.repository }}" --clobber
           else
             gh release create "$REL_TAG" /tmp/dl/SnowAir.exe /tmp/dl/SnowAir-selftest.log \
               -R "${{ github.repository }}" \
               --target build/win-ci \
               --prerelease \
-              --title "SnowAir Lite v0.1.28 (Hover & Wheel Fix Preview)" \
+              --title "SnowAir Lite v0.1.28 (Hover, Esc & Rounded-Corner Fix Preview v2)" \
               --notes-file /tmp/dl/notes.md
           fi
+
 

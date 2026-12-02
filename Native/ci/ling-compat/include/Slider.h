@@ -70,9 +70,9 @@ namespace Ling {
 		// 滑块两态的 brush 缓存下来，hover 切换只做引用替换，不再每次 new（同 Button）。
 		winrt::Windows::UI::Composition::CompositionColorBrush thumbBrush{ nullptr };
 		winrt::Windows::UI::Composition::CompositionColorBrush hoverThumbBrush{ nullptr };
-		winrt::event_token downTok{}, moveTok{}, upTok{}, wheelTok{};
+		winrt::event_token downTok{}, moveTok{}, upTok{}, wheelTok{}, captureLostTok{};
 		float minVal{ 0.f }, maxVal{ 100.f }, value{ 0.f }, step{ 0.f };
-		float thumbR{ 3.f };
+		float thumbR{ 7.f };
 		bool trackFullWidth{ false };
 		bool dragging{ false }, isHover{ false };
 	};
